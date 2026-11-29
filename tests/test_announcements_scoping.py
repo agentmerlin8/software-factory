@@ -617,3 +617,63 @@ def test_copilot_round3_async_return_types_jsx_ops_and_sound_unmount(tmp_path):
   return <div><p role="status">{announcement}</p>{editingId !== null && (<p role={editRejected ? "alert" : undefined}>error</p>)}</div>;
 }''')
     assert not check_file(cond_unmount).passed
+
+
+def test_copilot_round4_outer_parens_typed_arrows_negated_ternary_and_named_inline_storage(tmp_path):
+    # 1. Outer parens around entire JSX expression {(editingId !== null && (...))} (4733520903)
+    outer_parens = tmp_path / "OuterParens.tsx"
+    outer_parens.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() { addTask("a"); setTasks([]); setAnnouncement("Added"); }
+  return <div><p role="status">{announcement}</p>{(editingId !== null && (<p role={editRejected ? "alert" : undefined}>error</p>))}</div>;
+}''')
+    assert check_file(outer_parens).passed
+
+    # 2. Variable arrow with function type annotation `const handleDelete: (id: string) => void = ...` (4733520927)
+    typed_var_arrow = tmp_path / "TypedVarArrow.tsx"
+    typed_var_arrow.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  const handleDelete: (id: string) => void = (id) => {
+    deleteTask(id);
+    setTasks([]);
+    setAnnouncement("Deleted.");
+  };
+  return <div><p role="status">{announcement}</p><p role={rejected ? "alert" : undefined}>err</p><button onClick={() => handleDelete("1")}>Del</button></div>;
+}''')
+    assert not check_file(typed_var_arrow).passed
+
+    # 3. Negated/null ternary `{!isCollapsed ? (<p role=.../>) : null}` stays locally scoped (4733520946)
+    neg_ternary = tmp_path / "NegTernary.tsx"
+    neg_ternary.write_text('''export default function App() {
+  const [isCollapsed, setIsCollapsed] = useState(true);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() { addTask("a"); setTasks([]); setAnnouncement("Added"); }
+  return <div><p role="status">{announcement}</p>{!isCollapsed ? (<p role={editRejected ? "alert" : undefined}>error</p>) : null}</div>;
+}''')
+    assert check_file(neg_ternary).passed
+
+    # ...while a handler touching `isCollapsed` without clearing `editRejected` STILL fails (no false unmount):
+    neg_ternary_mut = tmp_path / "NegTernaryMut.tsx"
+    neg_ternary_mut.write_text('''export default function App() {
+  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleTogglePanel() { saveTasks([]); setIsCollapsed(false); setAnnouncement("Saved"); }
+  return <div><p role="status">{announcement}</p>{!isCollapsed ? (<p role={editRejected ? "alert" : undefined}>error</p>) : null}</div>;
+}''')
+    assert not check_file(neg_ternary_mut).passed
+
+    # 4. Untyped named inline storage listener alongside active mutation & shared alert (4733520968)
+    named_inline_storage = tmp_path / "NamedInlineStorage.tsx"
+    named_inline_storage.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() { addTask("a"); setTasks([]); setRejected(false); setAnnouncement("Added"); }
+  window.addEventListener("storage", function handleStorage(event) { setTasks(loadTasks()); });
+  return <div><p role="status">{announcement}</p><p role={rejected ? "alert" : undefined}>err</p></div>;
+}''')
+    assert check_file(named_inline_storage).passed

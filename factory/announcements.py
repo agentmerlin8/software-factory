@@ -62,17 +62,18 @@ def _skip_js(text: str, i: int, q: str) -> tuple[int, str, bool]:
 
 def _scan_tsx(text: str):
     ends: dict[int, int] = {}
-    ops: dict[int, list[tuple[str, int]]] = {}
-    stack, pdepths, modes, q, closing, i, n = [], [], ["js"], "", False, 0, len(text)
+    paren_ends: dict[int, int] = {}
+    ops: dict[int, list[tuple[str, int, int]]] = {}
+    stack, pstacks, bdepths, modes, q, closing, i, n = [], [], [], ["js"], "", False, 0, len(text)
     while i < n:
         c = text[i]
         if q or (modes[-1] == "js" and (text.startswith(("//", "/*"), i) or c in "'\"`")):
             i, q, _ = _skip_js(text, i, q); continue
         if modes[-1] == "tag" and c in "'\"": q = c
         elif c == "{":
-            stack.append(i); pdepths.append(0); ops[i] = []; modes.append("js")
+            stack.append(i); pstacks.append([]); bdepths.append(0); ops[i] = []; modes.append("js")
         elif c == "}" and modes[-1] != "tag":
-            if stack: ends[stack.pop()] = i + 1; pdepths.pop()
+            if stack: ends[stack.pop()] = i + 1; pstacks.pop(); bdepths.pop()
             if len(modes) > 1: modes.pop()
         elif modes[-1] == "tag" and text.startswith("/>", i):
             modes.pop(); i += 2; continue
@@ -84,16 +85,19 @@ def _scan_tsx(text: str):
               and (text.startswith("</", i) or modes[-1] == "jsx" or not i or not re.match(r"[A-Za-z0-9_$]", text[i - 1]))):
             closing = text.startswith("</", i); modes.append("tag")
         elif modes[-1] == "js" and stack:
-            if c in "([": pdepths[-1] += 1
-            elif c in ")]": pdepths[-1] = max(0, pdepths[-1] - 1)
-            elif pdepths[-1] == 0:
+            if c == "(": pstacks[-1].append(i)
+            elif c == ")" and pstacks[-1]: paren_ends[pstacks[-1].pop()] = i + 1
+            elif c == "[": bdepths[-1] += 1
+            elif c == "]": bdepths[-1] = max(0, bdepths[-1] - 1)
+            elif bdepths[-1] == 0:
+                pd = len(pstacks[-1])
                 if text.startswith("?.", i): i += 2; continue
                 hit = next((t for t in ("&&", "||", "??") if text.startswith(t, i)), "")
-                if hit: ops[stack[-1]].append((hit, i)); i += 2; continue
-                if c in "?:": ops[stack[-1]].append((c, i))
+                if hit: ops[stack[-1]].append((hit, i, pd)); i += 2; continue
+                if c in "?:": ops[stack[-1]].append((c, i, pd))
         i += 1
     for open_idx in stack: ends[open_idx] = n
-    return ends, sorted(ends.items()), ops
+    return ends, sorted(ends.items()), ops, paren_ends
 
 
 def _balanced(text: str, start: int, open_ch: str, close_ch: str) -> int:
@@ -115,8 +119,7 @@ def _expr_span(text: str, start: int, brace_ends: dict[int, int]) -> tuple[str, 
     if text[i] == "{":
         hi = brace_ends.get(i, n)
         return text[i:hi], i, hi
-    p = k = 0
-    q, j = "", i
+    p, k, q, j = 0, 0, "", i
     while j < n:
         nxt, q, skipped = _skip_js(text, j, q)
         if skipped: j = nxt; continue
@@ -139,13 +142,13 @@ def _expr_span(text: str, start: int, brace_ends: dict[int, int]) -> tuple[str, 
     return text[i:j], i, j
 
 
-def _skip_return_type(text: str, pos: int, arrow: bool) -> int:
+def _skip_ts_type(text: str, pos: int, target: str) -> int:
     i, n = pos, len(text)
     while i < n and text[i].isspace(): i += 1
     if i >= n or text[i] != ":": return i
     i += 1
     while i < n and text[i].isspace(): i += 1
-    if not arrow and i < n and text[i] == "{":
+    if target == "{" and i < n and text[i] == "{":
         i = _balanced(text, i, "{", "}")
         if i < 0: return -1
     p = a = b = k = 0
@@ -154,7 +157,11 @@ def _skip_return_type(text: str, pos: int, arrow: bool) -> int:
         nxt, q, skipped = _skip_js(text, i, q)
         if skipped: i = nxt; continue
         c = text[i]
-        if p == a == b == k == 0 and ((arrow and text.startswith("=>", i)) or (not arrow and c == "{")): return i
+        if p == a == b == k == 0:
+            if target == "=>" and text.startswith("=>", i): return i
+            if target == "{" and c == "{": return i
+            if target == "=" and c == "=" and not text.startswith(("=>", "=="), i) and text[i - 1] not in "!<>=":
+                return i
         if c == "(": p += 1
         elif c == ")": p = max(0, p - 1)
         elif c == "<": a += 1
@@ -163,7 +170,7 @@ def _skip_return_type(text: str, pos: int, arrow: bool) -> int:
         elif c == "}": b = max(0, b - 1)
         elif c == "[": k += 1
         elif c == "]": k = max(0, k - 1)
-        elif p == a == b == k == 0 and c in ";\n": break
+        elif p == a == b == k == 0 and c == ";": break
         i += 1
     return -1
 
@@ -183,7 +190,7 @@ def _parse_callable(text: str, pos: int, brace_ends: dict[int, int]):
         while j < n and text[j].isspace(): j += 1
         p_end = _balanced(text, j, "(", ")")
         if p_end < 0: return None
-        b_pos = _skip_return_type(text, p_end, arrow=False)
+        b_pos = _skip_ts_type(text, p_end, "{")
         if b_pos < 0 or b_pos >= n or text[b_pos] != "{": return None
         body, _, hi = _expr_span(text, b_pos, brace_ends)
         return text[j:p_end], body, start_i, hi
@@ -196,7 +203,7 @@ def _parse_callable(text: str, pos: int, brace_ends: dict[int, int]):
     if j < n and text[j] == "(":
         p_end = _balanced(text, j, "(", ")")
         if p_end < 0: return None
-        params, a_pos = text[j:p_end], _skip_return_type(text, p_end, arrow=True)
+        params, a_pos = text[j:p_end], _skip_ts_type(text, p_end, "=>")
     else:
         m_id = re.match(r"([A-Za-z_$][\w$]*)", text[j:])
         if not m_id or m_id.group(1) in {"async", "function", "return", "new", "typeof", "void"}: return None
@@ -213,8 +220,12 @@ def _declarations(text: str, brace_ends: dict[int, int], user_handlers: bool = F
     for m in re.finditer(rf"\b(?:async\s+)?function\s+({ident})\b", text):
         parsed = _parse_callable(text, m.start(), brace_ends)
         if parsed: yield m.group(1), parsed[1], parsed[2], parsed[3], parsed[0], False
-    for m in re.finditer(rf"\b(?:const|let|var)\s+({ident})(?:\s*:[^=]+)?\s*=", text):
-        parsed = _parse_callable(text, m.end(), brace_ends)
+    for m in re.finditer(rf"\b(?:const|let|var)\s+({ident})\b", text):
+        eq = _skip_ts_type(text, m.end(), "=")
+        if eq < 0: continue
+        while eq < len(text) and text[eq].isspace(): eq += 1
+        if eq >= len(text) or text[eq] != "=" or text.startswith(("==", "=>"), eq): continue
+        parsed = _parse_callable(text, eq + 1, brace_ends)
         if parsed: yield m.group(1), parsed[1], m.start(), parsed[3], parsed[0], False
     if user_handlers:
         for m in re.finditer(r"on([A-Z]\w*)\s*=\s*\{", text):
@@ -295,24 +306,30 @@ def _strip_outer_parens(s: str) -> str:
 
 
 def _mount_guard(text: str, role_start: int, pairs: list[tuple[int, int]],
-                 frame_ops: dict[int, list[tuple[str, int]]],
+                 frame_ops: dict[int, list[tuple[str, int, int]]],
+                 paren_ends: dict[int, int],
                  states: dict[str, str]) -> tuple[list[str], list[str], set[str], tuple[int, int] | None]:
     for brace, guard_end in reversed([(lo, hi) for lo, hi in pairs if lo < role_start < hi]):
-        f_ops = frame_ops.get(brace, [])
+        expr_lo, expr_hi, outer_p = brace + 1, guard_end - 1, 0
+        while True:
+            while expr_lo < expr_hi and text[expr_lo].isspace(): expr_lo += 1
+            while expr_hi > expr_lo and text[expr_hi - 1].isspace(): expr_hi -= 1
+            if (expr_lo < expr_hi and text[expr_lo] == "(" and paren_ends.get(expr_lo) == expr_hi
+                    and expr_lo < role_start < expr_hi - 1):
+                expr_lo += 1; expr_hi -= 1; outer_p += 1
+            else: break
+        f_ops = [(op, pos) for op, pos, pd in frame_ops.get(brace, []) if pd == outer_p and expr_lo <= pos < expr_hi]
         if any(op in {"||", "??"} for op, _ in f_ops): continue
         before = [(op, pos) for op, pos in f_ops if pos < role_start]
         if not before: continue
         first_op, first_pos = before[0]
-        subtree_end = guard_end
+        subtree_end = expr_hi
         if first_op == "?":
             if any(op == ":" and pos > first_pos for op, pos in before): continue
-            cond = text[brace + 1:first_pos]
-            inner_q = _strip_outer_parens(cond)
-            if inner_q.startswith("!") or re.search(r"(?<!!)(?:===|==)\s*(?:null|undefined|false|['\"]['\"])", inner_q):
-                continue
+            cond = text[expr_lo:first_pos]
             colons = [pos for op, pos in f_ops if op == ":" and pos > first_pos]
             if colons: subtree_end = colons[0]
-        elif first_op == "&&": cond = text[brace + 1:before[-1][1]]
+        elif first_op == "&&": cond = text[expr_lo:before[-1][1]]
         else: continue
         if ".map(" in cond: continue
         inner = _strip_outer_parens(cond)
@@ -320,29 +337,30 @@ def _mount_guard(text: str, role_start: int, pairs: list[tuple[int, int]],
         if names:
             setters = list(dict.fromkeys(states[n] for n in names))
             unmounts = _unmount_literals(inner, names[0]) if len(names) == 1 else set()
-            return names, setters, unmounts, (brace, subtree_end)
+            return names, setters, unmounts, (expr_lo, subtree_end)
     return [], [], set(), None
 
 
 def check_stale_alert_flags(text: str, name: str, brace_ends: dict[int, int] | None = None,
                             pairs: list[tuple[int, int]] | None = None,
-                            frame_ops: dict[int, list[tuple[str, int]]] | None = None) -> list[str]:
+                            frame_ops: dict[int, list[tuple[str, int, int]]] | None = None,
+                            paren_ends: dict[int, int] | None = None) -> list[str]:
     """Every flag gating a conditional assertive alert must be cleared on
     every mutation handler's success path — else a successful mutation
     leaves a stale error visible (and assertively announced)."""
-    if brace_ends is None or pairs is None or frame_ops is None:
-        brace_ends, pairs, frame_ops = _scan_tsx(text)
+    if brace_ends is None or pairs is None or frame_ops is None or paren_ends is None:
+        brace_ends, pairs, frame_ops, paren_ends = _scan_tsx(text)
     states = dict(re.findall(r"const\s*\[\s*(\w+)\s*,\s*(\w+)\s*\]\s*=\s*useState", text))
     alerts: list[tuple[set[str], list[str], list[str], set[str], tuple[int, int] | None]] = []
     for m in _ALERT_FLAG_ROLE.finditer(text):
         fl = set(re.findall(r"[A-Za-z_$][\w$]*", m.group(1))) - {"true", "false", "null", "undefined", "alert"}
-        g, s, u, sp = _mount_guard(text, m.start(), pairs, frame_ops, states)
+        g, s, u, sp = _mount_guard(text, m.start(), pairs, frame_ops, paren_ends, states)
         alerts.append((fl, g, s, u, sp))
     if not alerts:
         return []
-    passive, _ = _passive_callbacks(text, brace_ends)
-    handlers = [(h, b, lo, inl) for h, b, lo, _, _, inl in _declarations(text, brace_ends, True)
-                if h not in passive and _MUTATION.search(b)]
+    passive, p_spans = _passive_callbacks(text, brace_ends)
+    handlers = [(h, b, lo, inl) for h, b, lo, hi, _, inl in _declarations(text, brace_ends, True)
+                if h not in passive and not any(pl <= lo and hi <= ph for pl, ph in p_spans) and _MUTATION.search(b)]
     failures = []
     for hname, body, h_lo, is_inline in handlers:
         m_catch = re.search(r"\}\s*catch\b", body)
@@ -385,7 +403,7 @@ def check_file(path: Path) -> AnnouncementResult:
         return AnnouncementResult(False, [f"{p.name}: unreadable/decode failure"])
     failures: list[str] = []
     warnings: list[str] = []
-    brace_ends, pairs, frame_ops = _scan_tsx(text)
+    brace_ends, pairs, frame_ops, paren_ends = _scan_tsx(text)
     _, passive_spans = _passive_callbacks(text, brace_ends)
     active_text = text
     for lo, hi in sorted(passive_spans, reverse=True):
@@ -418,7 +436,7 @@ def check_file(path: Path) -> AnnouncementResult:
 
     # TOD-4 round-1 class (recurred across TOD-2/3/4): a flag gating the
     # shared assertive alert must be cleared on every mutation success path.
-    failures.extend(check_stale_alert_flags(text, p.name, brace_ends, pairs, frame_ops))
+    failures.extend(check_stale_alert_flags(text, p.name, brace_ends, pairs, frame_ops, paren_ends))
 
     return AnnouncementResult(passed=not failures, failures=failures,
                               warnings=warnings)
