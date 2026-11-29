@@ -31,5 +31,5 @@
 
 ## Definition of done
 - `.venv/bin/pytest` green + `prove_new_tests` (`BKO-2`) proven on `tests/test_charter.py` + `untouched_tests` green.
-- Diff within `OC-17` review budget (`<=400` product lines, `<=6` product files).
+- Keep the PR small per owner directive: target `<=150` product+visual changed lines (hard `OC-17` gate cap `<=400` lines, `<=6` product files).
 - Committed on branch `bko-3`; PR opened with Copilot review requested; human merges.

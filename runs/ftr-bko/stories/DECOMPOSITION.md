@@ -4,7 +4,7 @@
 **Target repo:** `agentmerlin8/software-factory` (`/home/merlin/Work/software-factory`)
 **Feature issue:** #13 (`FTR-BKO`) · **Story issues:** `BKO-1` (#14), `BKO-2` (#15), `BKO-3` (#16), `BKO-4` (#17), `BKO-5` (#18)
 **Dependency order:** `BKO-1` -> `BKO-2` -> `BKO-3` -> `BKO-4` -> `BKO-5`
-(Expand-first; each slice independently mergeable to `main`; `<=400` product+visual lines, `<=6` product files, `<=6` ACs per `DEC-023` & `OC-17`.)
+(Expand-first; each slice independently mergeable to `main`; `<=150` product+visual lines (owner small-PR directive; hard gate cap 400), `<=6` product files, `<=6` ACs per `DEC-023` & `OC-17`.)
 
 ## Slice Summary & Ordering Rationale
 
@@ -34,4 +34,4 @@
 | How do `BKO-3` and `BKO-4` avoid colliding on `factory/policy.py`? | `RESOLVED` | Ordered sequentially (`BKO-3` merges before `BKO-4` branches from `origin/main` per `OC-3` trunk-based law). | Parallel branches touching `policy.py` would force rebase + re-review rounds. |
 | Why include configurable `build_cmd`/`test_cmd` inside `BKO-2`? | `RESOLVED` | `factory/gates.py` currently hardcodes `npm run build` / `npx vitest run`; parameterizing with backward-compatible defaults lets `prove_new_tests` and `gates.pre_review` grade Python (`pytest`) repos including `software-factory` itself. | Without configurable test commands, `software-factory` cannot run its own `gate` CLI on itself. |
 | Should `BKO-1..5` merge under `workspace.json` (`copilot_review: required`, `human_merge: true`)? | `RESOLVED` | Yes — standing directive in `workspace.json` (`2026-11-16`): pre-PR gates + cold cross-family/critic review -> open PR -> request & monitor Copilot review -> human merge. | Skipping Copilot request violates repo `workspace.json` policy. |
-| Execute `BKO-1..5` via our Hermes factory CLI, Addy Osmani's repo harness, or a hybrid? | `ESCALATED` | Owner choice at kickoff: our factory CLI (`runs/ftr-bko/ledger.jsonl` + board sync) is primary; Addy's `prove-test.sh` + cold `factory-critic` can optionally run untracked (`.git/info/exclude`) as bootstrap verifier on `BKO-1..2` until `BKO-2` lands natively. | Choosing committed Addy `install.sh` would add ~35 `.claude/.codex` template files to the public repo. |
+| Execute `BKO-1..5` via our Hermes factory CLI, Addy Osmani's repo harness, or a hybrid? | `RESOLVED` | Owner decision (2026-11-29): run native Hermes dispatch loops across all 5 stories sequentially, keeping every PR small (`<=150` product+visual changed lines target). | Mixing harnesses adds unnecessary moving parts; oversized PRs multiply review rounds. |

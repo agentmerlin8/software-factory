@@ -29,5 +29,5 @@
 
 ## Definition of done
 - `.venv/bin/pytest` green across the entire suite (`0` failures), AND `prove_new_tests` proves `tests/test_prove_and_untouched.py` itself fails when `factory/mutation.py` / `factory/gates.py` changes are reverted against `main`!
-- Diff within `OC-17` review budget (`<=400` product lines, `<=6` product files).
+- Keep the PR small per owner directive: target `<=150` product+visual changed lines (hard `OC-17` gate cap `<=400` lines, `<=6` product files).
 - Committed on branch `bko-2`; PR opened with Copilot review requested; human merges.

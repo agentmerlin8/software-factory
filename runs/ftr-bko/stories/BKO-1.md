@@ -28,5 +28,5 @@
 ## Definition of done
 - `.venv/bin/pytest` passes all existing + new tests (`0` failures).
 - Regression tests proven red against `main` `factory/announcements.py` before fix and green after fix.
-- Diff within `OC-17` review budget (`<=400` product lines, `<=6` product files).
+- Keep the PR small per owner directive: target `<=150` product+visual changed lines (hard `OC-17` gate cap `<=400` lines, `<=6` product files).
 - Committed on branch `bko-1`; PR opened with Copilot review requested; human merges.
