@@ -533,3 +533,87 @@ def test_copilot_round2_callback_and_guard_edge_cases(tmp_path):
     r_sub = check_file(subtree_bound)
     assert not r_sub.passed
     assert any("handleRename" in f and "editRejected" in f for f in r_sub.failures)
+
+
+def test_copilot_round3_async_return_types_jsx_ops_and_sound_unmount(tmp_path):
+    # 1. Async named arrow & inline async JSX mutation handlers must be caught (4733467275)
+    async_mut = tmp_path / "AsyncMut.tsx"
+    async_mut.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  const handleDelete = async (id: string): Promise<void> => {
+    await deleteTask(id);
+    setTasks([]);
+    setAnnouncement("Deleted.");
+  };
+  return <div><p role="status">{announcement}</p><p role={rejected ? "alert" : undefined}>err</p><button onClick={handleDelete}>Del</button></div>;
+}''')
+    assert not check_file(async_mut).passed
+
+    async_inline = tmp_path / "AsyncInline.tsx"
+    async_inline.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  return <div><p role="status">{announcement}</p><p role={rejected ? "alert" : undefined}>err</p><button onClick={async () => { await deleteTask("1"); setAnnouncement("Deleted."); }}>Del</button></div>;
+}''')
+    assert not check_file(async_inline).passed
+
+    # 2. Return-type annotated StorageEvent function + async inline passive listener (4733467395, 4733467423)
+    typed_passive = tmp_path / "TypedPassive.tsx"
+    typed_passive.write_text('''export default function App() {
+  const [tasks, setTasks] = useState([]);
+  function handleStorage(event: StorageEvent): void { setTasks(loadTasks()); }
+  window.addEventListener("storage", handleStorage);
+  window.addEventListener("storage", async (event: StorageEvent): Promise<void> => { setTasks(loadTasks()); });
+  return <ul>{tasks.length}</ul>;
+}''')
+    assert check_file(typed_passive).passed
+
+    # 3. JSX prose apostrophe in ternary consequent must not hide `:` alternate branch (4733467295)
+    prose_ternary = tmp_path / "ProseTernary.tsx"
+    prose_ternary.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>("1");
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSave() { saveTasks([]); setEditingId(null); setAnnouncement("Saved."); }
+  return <div><p role="status">{announcement}</p>{editingId ? (<span>Can't edit</span>) : (<p role={rejected ? "alert" : undefined}>error</p>)}</div>;
+}''')
+    assert not check_file(prose_ternary).passed
+
+    # 4. Loose equality `editingId == 0` must not exempt `setEditingId(false)` (4733467314)
+    loose_eq = tmp_path / "LooseEq.tsx"
+    loose_eq.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<any>(0);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSave() { saveTasks([]); setEditingId(false); setAnnouncement("Saved."); }
+  return <div><p role="status">{announcement}</p>{editingId == 0 && (<p role={editRejected ? "alert" : undefined}>error</p>)}</div>;
+}''')
+    assert not check_file(loose_eq).passed
+
+    # 5. OR fallback `{editingId && (<span/>) || (<p role=.../>)}` must not inherit AND guard (4733467338)
+    or_fallback = tmp_path / "OrFallback.tsx"
+    or_fallback.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>("1");
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSave() { saveTasks([]); setEditingId(null); setAnnouncement("Saved."); }
+  return <div><p role="status">{announcement}</p>{editingId && (<span>Editing</span>) || (<p role={rejected ? "alert" : undefined}>error</p>)}</div>;
+}''')
+    assert not check_file(or_fallback).passed
+
+    # 6. Conditional unmount `if (!keepEditing) setEditingId(null)` must NOT exempt clearing (4733467370)
+    cond_unmount = tmp_path / "CondUnmount.tsx"
+    cond_unmount.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>("1");
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSave(keepEditing: boolean) {
+    updateTask("1", "x");
+    setTasks([]);
+    if (!keepEditing) setEditingId(null);
+    setAnnouncement("Saved.");
+  }
+  return <div><p role="status">{announcement}</p>{editingId !== null && (<p role={editRejected ? "alert" : undefined}>error</p>)}</div>;
+}''')
+    assert not check_file(cond_unmount).passed
