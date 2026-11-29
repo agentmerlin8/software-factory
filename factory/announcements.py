@@ -26,6 +26,9 @@ _ASSERTIVE_ONLY = re.compile(
     r'role\s*=\s*\{[^}]*["\']alert["\'][^}]*\}')
 
 # Handlers that mutate persisted state (the store seam calls).
+_STORE_MUTATION = re.compile(
+    r"\b(addTask|saveTasks|deleteTask|removeTask|toggleTask|updateTask|"
+    r"saveFilter|clearTasks)\s*\(")
 _MUTATION = re.compile(
     r"\b(addTask|saveTasks|deleteTask|removeTask|toggleTask|updateTask|"
     r"setTasks|saveFilter|clearTasks)\s*\(")
@@ -70,28 +73,90 @@ def _success_region(body: str) -> str:
     return body[:idx] if idx != -1 else body
 
 
-def check_stale_alert_flags(text: str, name: str) -> list[str]:
-    """Every flag gating a conditional assertive alert must be cleared on
-    every mutation handler's success path — else a successful mutation
-    leaves a stale error visible (and assertively announced)."""
-    flags: set[str] = set()
-    for m in _ALERT_FLAG_ROLE.finditer(text):
-        flags.update(re.findall(r"[A-Za-z_$][\w$]*", m.group(1)))
-    if not flags:
-        return []
-    failures = []
-    for hname, body in _handler_bodies(text):
-        if not _MUTATION.search(body):
+def _passive_handler_names(text: str) -> set[str]:
+    passive: set[str] = set()
+    binding = re.compile(r'addEventListener\s*\(\s*["\']storage["\']\s*,\s*(\w+)')
+    passive.update(binding.findall(text))
+    for name, _ in _handler_bodies(text):
+        if re.search(r"function\s+" + re.escape(name) + r"\s*\([^)]*StorageEvent[^)]*\)", text):
+            passive.add(name)
+    return passive
+
+
+def _active_mutation_handlers(text: str) -> list[tuple[str, str]]:
+    passive = _passive_handler_names(text)
+    active = []
+    for name, body in _handler_bodies(text):
+        if name in passive:
             continue
+        if _MUTATION.search(body):
+            active.append((name, body))
+    return active
+
+
+def _component_has_mutation(text: str) -> bool:
+    if _STORE_MUTATION.search(text):
+        return True
+    return bool(_active_mutation_handlers(text))
+
+
+def _mount_guard(text: str, role_start: int) -> tuple[list[str], str | None]:
+    prefix = text[max(0, role_start - 600):role_start]
+    candidates = list(re.finditer(r"\{\s*([A-Za-z_$][\w$.]*(?:[^{}\n]*?))\s*(?:&&|\?)\s*(?:\(|<)", prefix))
+    if not candidates:
+        return [], None
+    guard = candidates[-1].group(1).strip()
+    names = [n for n in re.findall(r"[A-Za-z_$][\w$]*", guard)
+             if n not in {"true", "false", "null", "undefined", "task", "id", "else"}]
+    if not names:
+        return [], None
+    primary = names[0]
+    setter = "set" + primary[0].upper() + primary[1:]
+    return list(dict.fromkeys(names)), setter
+
+
+def check_stale_alert_flags(text: str, name: str) -> list[str]:
+    """Require clearing for shared alerts; scope mount-guarded alert flags."""
+    alerts = []
+    for m in _ALERT_FLAG_ROLE.finditer(text):
+        flags = set(re.findall(r"[A-Za-z_$][\w$]*", m.group(1)))
+        flags -= {"true", "false", "null", "undefined", "alert"}
+        guard_names, guard_setter = _mount_guard(text, m.start())
+        alerts.append((flags, guard_names, guard_setter))
+    if not alerts:
+        return []
+
+    failures = []
+    for hname, body in _active_mutation_handlers(text):
         success = _success_region(body)
-        for flag in sorted(flags):
-            clear = re.compile(
-                r"\bset" + flag[0].upper() + re.escape(flag[1:]) + r"\s*\(\s*false\s*\)")
-            if not clear.search(success):
-                failures.append(
-                    f"{name}: {hname} mutates state but its success path never "
-                    f"clears '{flag}' — a stale assertive alert can survive a "
-                    f"successful mutation (stale-alert-flag class)")
+        for flags, guard_names, guard_setter in alerts:
+            if guard_names:
+                related = any(
+                    re.search(r"\b" + re.escape(flag) + r"\b", body)
+                    for flag in flags
+                )
+                if guard_setter and re.search(r"\b" + re.escape(guard_setter) + r"\s*\(", body):
+                    related = True
+                if not related:
+                    continue
+
+                if guard_setter:
+                    unmounted = re.search(
+                        r"\b" + re.escape(guard_setter) +
+                        r"\s*\(\s*(?:null|undefined|[\"\'][\"\']|false)\s*\)",
+                        success)
+                    if unmounted:
+                        continue
+
+            for flag in sorted(flags):
+                clear = re.compile(
+                    r"\bset" + flag[0].upper() + re.escape(flag[1:]) +
+                    r"\s*\(\s*false\s*\)")
+                if not clear.search(success):
+                    failures.append(
+                        f"{name}: {hname} mutates state but its success path never "
+                        f"clears '{flag}' — a stale assertive alert can survive a "
+                        f"successful mutation (stale-alert-flag class)")
     return failures
 
 
@@ -108,12 +173,18 @@ class AnnouncementResult:
 def check_file(path: Path) -> AnnouncementResult:
     """A component that mutates state must announce success, not just errors."""
     p = Path(path)
-    text = p.read_text(encoding="utf-8")
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return AnnouncementResult(
+            passed=False,
+            failures=[f"{p.name}: unreadable/decode failure"],
+        )
     failures: list[str] = []
     warnings: list[str] = []
 
-    if not _MUTATION.search(text):
-        return AnnouncementResult(True)  # no mutations, nothing to announce
+    if not _component_has_mutation(text):
+        return AnnouncementResult(True)  # no active user mutations
 
     has_live = bool(_LIVE_REGION.search(text))
     has_assertive_only = bool(_ASSERTIVE_ONLY.search(text)) and not has_live
