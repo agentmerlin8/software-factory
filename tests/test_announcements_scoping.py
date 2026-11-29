@@ -94,6 +94,249 @@ export default function App() {
     assert any("rejected" in failure for failure in r.failures)
 
 
+def test_long_row_scoped_inline_edit_alert_not_slice_limited(tmp_path):
+    p = tmp_path / "App.tsx"
+    form = "\n".join([
+        '        <label htmlFor="edit">Edit</label>',
+        '        <input id="edit" value={editDraft} onChange={setEditDraft} />',
+        '        <button onClick={handleRename}>Save</button>',
+    ] * 80)
+    p.write_text(f'''export default function App() {{
+  const [editingId, setEditingId] = useState(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const [editStorageFailed, setEditStorageFailed] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() {{
+    setTasks([]);
+    setAnnouncement("Updated.");
+  }}
+  function handleRename() {{
+    setEditingId(null);
+    setEditRejected(false);
+    setEditStorageFailed(false);
+    setAnnouncement("Renamed.");
+  }}
+  return (
+    <div>
+      <p role="status" aria-live="polite">{{announcement}}</p>
+      {{editingId === task.id ? (
+    <form>
+{form}
+      <p role={{editRejected || editStorageFailed ? "alert" : undefined}}>error</p>
+    </form>
+  ) : null}}
+    </div>
+  );
+}}
+''')
+    r = check_file(p)
+    assert r.passed, r.named_failures()
+
+
+def test_closed_sibling_guard_does_not_mask_top_level_alert(tmp_path):
+    p = tmp_path / "App.tsx"
+    p.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleDelete(id: string) {
+    deleteTask(id);
+    setTasks([]);
+    setAnnouncement("Deleted.");
+  }
+  return (
+    <div>
+      <p role="status" aria-live="polite">{announcement}</p>
+      {other && <span>ok</span>}
+      <p role={rejected ? "alert" : undefined}>hint</p>
+    </div>
+  );
+}
+''')
+    r = check_file(p)
+    assert not r.passed
+    assert any("rejected" in failure for failure in r.failures)
+
+
+def test_storage_event_handler_with_store_mutation_is_not_passive(tmp_path):
+    p = tmp_path / "App.tsx"
+    p.write_text('''export default function App() {
+  const [tasks, setTasks] = useState([]);
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  useEffect(() => {
+    function handleStorage(event: StorageEvent) {
+      saveTasks(event.newValue);
+      setTasks(event.newValue);
+      setAnnouncement("Synced.");
+    }
+    window.addEventListener("storage", handleStorage);
+  }, []);
+  return (
+    <div>
+      <p role="status" aria-live="polite">{announcement}</p>
+      <p role={rejected ? "alert" : undefined}>hint</p>
+    </div>
+  );
+}
+''')
+    r = check_file(p)
+    assert not r.passed
+    assert any("rejected" in failure for failure in r.failures)
+
+
+def test_jsx_apostrophe_and_js_escaped_quotes_do_not_break_mount_scope(tmp_path):
+    p = tmp_path / "App.tsx"
+    p.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() {
+    const msg = 'couldn\\\'t';
+    setTasks([]);
+    setAnnouncement(msg);
+  }
+  return (
+    <div>
+      <p>Task couldn't be saved</p>
+      <p role="status" aria-live="polite">{announcement}</p>
+      {editingId === task.id && (<p role={editRejected ? "alert" : undefined}>error</p>)}
+    </div>
+  );
+}
+''')
+    r = check_file(p)
+    assert r.passed, r.named_failures()
+
+
+def test_ternary_alternate_is_unguarded_and_parenthesized_negated_guards_are_scoped(tmp_path):
+    alternate = tmp_path / "Alternate.tsx"
+    alternate.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleDelete(id: string) {
+    deleteTask(id);
+    setTasks([]);
+    setAnnouncement("Deleted.");
+  }
+  return (
+    <div>
+      <p role="status" aria-live="polite">{announcement}</p>
+      {isEmpty ? (<p>No tasks</p>) : (<div><p role={rejected ? "alert" : undefined}>hint</p></div>)}
+    </div>
+  );
+}
+''')
+    r = check_file(alternate)
+    assert not r.passed
+    assert any("rejected" in failure for failure in r.failures)
+
+    parenthesized = tmp_path / "Parenthesized.tsx"
+    parenthesized.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() {
+    addTask(title);
+    setTasks([]);
+    setAnnouncement("Added.");
+  }
+  return (
+    <div>
+      <p role="status" aria-live="polite">{announcement}</p>
+      {(editingId !== null) && (<p role={editRejected ? "alert" : undefined}>error</p>)}
+      {!isCollapsed && (<p role="status">hint</p>)}
+    </div>
+  );
+}
+''')
+    r = check_file(parenthesized)
+    assert r.passed, r.named_failures()
+
+
+def test_dual_wired_storage_handler_is_mutation_and_arrow_inline_mutations_count(tmp_path):
+    dual = tmp_path / "Dual.tsx"
+    dual.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSync() {
+    const nextTasks = loadTasks();
+    setTasks(nextTasks);
+    setAnnouncement("Refreshed.");
+  }
+  return (
+    <div>
+      <p role="status" aria-live="polite">{announcement}</p>
+      <p role={rejected ? "alert" : undefined}>hint</p>
+      <button onClick={handleSync}>Refresh</button>
+      {useEffect(() => window.addEventListener("storage", handleSync), [])}
+    </div>
+  );
+}
+''')
+    r = check_file(dual)
+    assert not r.passed
+    assert any("rejected" in failure for failure in r.failures)
+
+    arrow = tmp_path / "Arrow.tsx"
+    arrow.write_text('''export default function App() {
+  const [tasks, setTasks] = useState([]);
+  const handleClear = () => { setTasks([]); };
+  return <button onClick={handleClear}>Clear</button>;
+}
+''')
+    r = check_file(arrow)
+    assert not r.passed
+
+
+def test_closed_sibling_and_inline_attribute_lexer_keep_top_level_scoping(tmp_path):
+    sibling = tmp_path / "Sibling.tsx"
+    sibling.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleDelete(id: string) {
+    deleteTask(id);
+    setTasks([]);
+    setAnnouncement("Deleted.");
+  }
+  return (
+    <div>
+      <p role="status" aria-live="polite">{announcement}</p>
+      {other && <span>couldn't sync</span>}
+      <p role={rejected ? "alert" : undefined}>hint</p>
+    </div>
+  );
+}
+''')
+    r = check_file(sibling)
+    assert not r.passed
+    assert any("rejected" in failure for failure in r.failures)
+
+    inline = tmp_path / "Inline.tsx"
+    inline.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() {
+    setTasks([]);
+    setAnnouncement("Updated.");
+  }
+  return (
+    <div>
+      <p role="status" aria-live="polite">{announcement}</p>
+      {editingId === task.id && (
+        <div>
+          <input onChange={(e) => { if (e.target.value.length > 0) setEditDraft(e.target.value); }} />
+          <p role={editRejected ? "alert" : undefined}>error</p>
+        </div>
+      )}
+    </div>
+  );
+}
+''')
+    r = check_file(inline)
+    assert r.passed, r.named_failures()
+
+
 def test_unreadable_or_corrupt_utf8_file_fails_closed(tmp_path):
     missing = tmp_path / "missing.tsx"
     r = check_file(missing)
@@ -105,3 +348,105 @@ def test_unreadable_or_corrupt_utf8_file_fails_closed(tmp_path):
     r = check_file(corrupt)
     assert not r.passed
     assert "corrupt.tsx: unreadable/decode failure" in r.named_failures()
+
+
+def test_handler_with_comparison_and_early_return_still_requires_alert_clear(tmp_path):
+    p = tmp_path / "EarlyReturn.tsx"
+    p.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  function handleSubmit(title: string) {
+    if (title.length < 1) return;
+    addTask(title);
+    setTasks([]);
+    setAnnouncement("Added.");
+  }
+  return <><p role="status">ok</p><p role={rejected ? "alert" : undefined}>err</p></>;
+}''')
+    r = check_file(p)
+    assert not r.passed
+    assert any("rejected" in failure for failure in r.failures)
+
+
+def test_arrow_and_inline_storage_event_listeners_are_passive(tmp_path):
+    for filename, listener in (
+        ("Arrow.tsx", 'const handleStorage = (event: StorageEvent) => { setTasks(loadTasks()); };'),
+        ("Inline.tsx", 'window.addEventListener("storage", (event: StorageEvent) => { setTasks(loadTasks()); });'),
+    ):
+        p = tmp_path / filename
+        p.write_text(f'''export default function App() {{
+  const [rejected, setRejected] = useState(false);
+  {{ {listener} }}
+  return <p role={{rejected ? "alert" : undefined}}>err</p>;
+}}''')
+        assert check_file(p).passed
+
+
+def test_default_arrow_and_inline_jsx_mutations_require_alert_clear(tmp_path):
+    for filename, handler, element in (
+        ("Default.tsx", 'const handleDelete = (id: string = "") => { deleteTask(id); setTasks([]); setAnnouncement("Deleted."); };', '<button onClick={handleDelete}>Delete</button>'),
+        ("Inline.tsx", "", '<button onClick={() => { deleteTask(id); setTasks([]); setAnnouncement("Deleted."); }}>Delete</button>'),
+    ):
+        p = tmp_path / filename
+        p.write_text(f'''export default function App() {{
+  const [rejected, setRejected] = useState(false);
+  {handler}
+  return <><p role="status">ok</p><p role={{rejected ? "alert" : undefined}}>err</p>{element}</>;
+}}''')
+        assert not check_file(p).passed
+
+
+def test_typescript_generics_do_not_hide_row_scoped_alert_guard(tmp_path):
+    p = tmp_path / "Generic.tsx"
+    p.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const label = "can't {open";
+  function handleSubmit() {
+    setTasks([]);
+    setAnnouncement("Added.");
+  }
+  return <><p role="status">ok</p>{editingId === task.id && (<p role={editRejected ? "alert" : undefined}>err</p>)}</>;
+}''')
+    assert check_file(p).passed
+
+
+def test_null_or_compound_or_guards_do_not_falsely_unmount_on_falsy_setter(tmp_path):
+    null_guard = tmp_path / "NullGuard.tsx"
+    null_guard.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [rejected, setRejected] = useState(false);
+  function handleSave() {
+    saveTasks([]);
+    setEditingId(null);
+    setAnnouncement("Saved.");
+  }
+  return <><p role="status">ok</p>{editingId === null && (<p role={rejected ? "alert" : undefined}>err</p>)}</>;
+}''')
+    assert not check_file(null_guard).passed
+
+    or_guard = tmp_path / "OrGuard.tsx"
+    or_guard.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>("1");
+  const [creating, setCreating] = useState(true);
+  const [editRejected, setEditRejected] = useState(false);
+  function handleSave() {
+    saveTasks([]);
+    setEditingId(null);
+    setAnnouncement("Saved.");
+  }
+  return <><p role="status">ok</p>{(editingId || creating) && (<p role={editRejected ? "alert" : undefined}>err</p>)}</>;
+}''')
+    assert not check_file(or_guard).passed
+
+    nested_ternary_prop = tmp_path / "NestedProp.tsx"
+    nested_ternary_prop.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editRejected, setEditRejected] = useState(false);
+  function handleSubmit() {
+    addTask("x");
+    setTasks([]);
+    setAnnouncement("Added.");
+  }
+  return <><p role="status">ok</p>{editingId === task.id ? (<p className={editRejected ? "err" : "ok"} role={editRejected ? "alert" : undefined}>err</p>) : (<span/>)}</>;
+}''')
+    assert check_file(nested_ternary_prop).passed

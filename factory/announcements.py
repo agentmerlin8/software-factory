@@ -44,26 +44,34 @@ _ANNOUNCE_SETTER = re.compile(
 _ALERT_FLAG_ROLE = re.compile(
     r'role\s*=\s*\{\s*([^}]*?)\s*\?\s*["\']alert["\']')
 
-_HANDLER = re.compile(r"function\s+(handle\w+)\s*\([^)]*\)\s*\{")
+
+def _body_at(text: str, start: int) -> tuple[str, int, int]:
+    """Extract a brace-balanced block or braceless arrow expression."""
+    i = start
+    while i < len(text) and text[i].isspace(): i += 1
+    if i >= len(text): return "", i, i
+    if text[i] != "{":
+        end = min((n for n in (text.find(";", i), text.find("\n", i)) if n >= 0), default=len(text))
+        return text[i:end], i, end
+    depth = 0
+    for j in range(i, len(text)):
+        depth += (text[j] == "{") - (text[j] == "}")
+        if depth == 0: return text[i:j + 1], i, j + 1
+    return text[i:], i, len(text)
 
 
-def _handler_bodies(text: str) -> list[tuple[str, str]]:
-    """(name, body) for each top-level handle* function, brace-balanced."""
-    out = []
-    for m in _HANDLER.finditer(text):
-        depth = 0
-        i = m.end() - 1  # at the opening brace
-        start = i
-        while i < len(text):
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    out.append((m.group(1), text[start:i + 1]))
-                    break
-            i += 1
-    return out
+def _declarations(text: str, user_handlers: bool = False):
+    """Named handler bodies, plus positions and parameter signatures."""
+    ident = r"handle\w+" if user_handlers else r"[A-Za-z_$][\w$]*"
+    patterns = (rf"function\s+({ident})\s*(\([^)]*\))\s*\{{", rf"const\s+({ident})\s*=\s*((?:\([^)]*\)|[A-Za-z_$][\w$]*))\s*=>")
+    for pattern in patterns:
+        for m in re.finditer(pattern, text):
+            body, lo, hi = _body_at(text, m.end() - (pattern.endswith(r"\{")))
+            if body: yield m.group(1), body, lo, hi, m.group(2)
+    if user_handlers:
+        for m in re.finditer(r"on([A-Z]\w*)\s*=\s*\{\s*((?:\([^)]*\)|[A-Za-z_$][\w$]*))\s*=>", text):
+            body, lo, hi = _body_at(text, m.end())
+            if body: yield f"<inline on{m.group(1)}>", body, lo, hi, m.group(2)
 
 
 def _success_region(body: str) -> str:
@@ -73,90 +81,121 @@ def _success_region(body: str) -> str:
     return body[:idx] if idx != -1 else body
 
 
-def _passive_handler_names(text: str) -> set[str]:
-    passive: set[str] = set()
-    binding = re.compile(r'addEventListener\s*\(\s*["\']storage["\']\s*,\s*(\w+)')
-    passive.update(binding.findall(text))
-    for name, _ in _handler_bodies(text):
-        if re.search(r"function\s+" + re.escape(name) + r"\s*\([^)]*StorageEvent[^)]*\)", text):
-            passive.add(name)
-    return passive
+def _passive_callbacks(text: str) -> tuple[set[str], list[tuple[int, int]]]:
+    names, spans, bindings = set(), [], set()
+    for m in re.finditer(r'addEventListener\s*\(\s*["\']storage["\']\s*,', text):
+        lo = m.end()
+        callback = re.match(r"\s*(?:function\s*\([^)]*\)\s*\{|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)", text[lo:])
+        if callback:
+            body, start, end = _body_at(text, lo + callback.end() - (text[lo + callback.end() - 1] == "{"))
+            if not _STORE_MUTATION.search(body): spans.append((start, end))
+        arg = text[lo:text.find("\n", lo) if text.find("\n", lo) >= 0 else len(text)]
+        bindings |= set(re.findall(r"^\s*([A-Za-z_$][\w$]*)", arg)) | set(re.findall(r"=>\s*([A-Za-z_$][\w$]*)\s*\(", arg))
+    for name, body, lo, hi, params in _declarations(text):
+        dual = re.search(r"on[A-Z]\w*\s*=\s*\{[^}]*\b" + re.escape(name) + r"\b", text)
+        if (name in bindings or "StorageEvent" in params) and not _STORE_MUTATION.search(body) and not dual:
+            names.add(name); spans.append((lo, hi))
+    return names, spans
 
 
-def _active_mutation_handlers(text: str) -> list[tuple[str, str]]:
-    passive = _passive_handler_names(text)
-    active = []
-    for name, body in _handler_bodies(text):
-        if name in passive:
-            continue
-        if _MUTATION.search(body):
-            active.append((name, body))
-    return active
+def _active_mutation_handlers(text: str):
+    passive, _ = _passive_callbacks(text)
+    return [(name, body) for name, body, _, _, _ in _declarations(text, True)
+            if name not in passive and _MUTATION.search(body)]
 
 
 def _component_has_mutation(text: str) -> bool:
-    if _STORE_MUTATION.search(text):
-        return True
-    return bool(_active_mutation_handlers(text))
+    if _STORE_MUTATION.search(text): return True
+    _, spans = _passive_callbacks(text)
+    for lo, hi in sorted(spans, reverse=True): text = text[:lo] + " " * (hi - lo) + text[hi:]
+    return bool(_MUTATION.search(text))
 
 
-def _mount_guard(text: str, role_start: int) -> tuple[list[str], str | None]:
-    prefix = text[max(0, role_start - 600):role_start]
-    candidates = list(re.finditer(r"\{\s*([A-Za-z_$][\w$.]*(?:[^{}\n]*?))\s*(?:&&|\?)\s*(?:\(|<)", prefix))
-    if not candidates:
-        return [], None
-    guard = candidates[-1].group(1).strip()
-    names = [n for n in re.findall(r"[A-Za-z_$][\w$]*", guard)
-             if n not in {"true", "false", "null", "undefined", "task", "id", "else"}]
-    if not names:
-        return [], None
-    primary = names[0]
-    setter = "set" + primary[0].upper() + primary[1:]
-    return list(dict.fromkeys(names)), setter
+def _top_pos(s: str, op: str) -> int:
+    p = b = k = i = 0
+    q = ""
+    while i < len(s):
+        c = s[i]
+        if q:
+            if c == "\\": i += 2; continue
+            if c == q: q = ""
+        elif c in "'\"`": q = c
+        elif c == "(": p += 1
+        elif c == ")": p = max(0, p - 1)
+        elif c == "{": b += 1
+        elif c == "}": b = max(0, b - 1)
+        elif c == "[": k += 1
+        elif c == "]": k = max(0, k - 1)
+        elif p == b == k == 0 and s.startswith(op, i): return i
+        i += 1
+    return -1
+
+
+def _mount_guard(text: str, role_start: int):
+    stack, modes, quote, closing, i = [], ["js"], "", False, 0
+    while i < role_start:
+        c = text[i]
+        if quote:
+            if c == "\\": i += 2; continue
+            if c == quote: quote = ""
+        elif modes[-1] == "js" and text.startswith("//", i):
+            nl = text.find("\n", i); i = role_start if nl < 0 or nl >= role_start else nl; continue
+        elif modes[-1] == "js" and text.startswith("/*", i):
+            end = text.find("*/", i + 2); i = role_start if end < 0 or end + 2 >= role_start else end + 2; continue
+        elif c in "'\"`" and modes[-1] != "jsx": quote = c
+        elif c == "{": stack.append(i); modes.append("js")
+        elif c == "}" and modes[-1] != "tag":
+            if stack: stack.pop()
+            if len(modes) > 1: modes.pop()
+        elif modes[-1] == "tag" and text.startswith("/>", i): modes.pop(); i += 2; continue
+        elif modes[-1] == "tag" and c == ">":
+            modes.pop()
+            if closing and modes[-1] == "jsx": modes.pop()
+            elif not closing and not re.search(r"<\s*(?:input|br|hr|img|meta|link)\b", text[text.rfind("<", 0, i):i], re.I): modes.append("jsx")
+        elif c == "<" and (not i or not re.match(r"[A-Za-z0-9_$]", text[i - 1])) and re.match(r"</?[A-Za-z>]", text[i:i + 3]):
+            closing = text.startswith("</", i); modes.append("tag")
+        i += 1
+    states = dict(re.findall(r"const\s*\[\s*(\w+)\s*,\s*(\w+)\s*\]\s*=\s*useState", text))
+    for brace in reversed(stack):
+        region = text[brace + 1:role_start]
+        if ".map(" in region: continue
+        q, both = _top_pos(region, "?"), _top_pos(region, "&&")
+        if q >= 0 and (both < 0 or q < both):
+            if _top_pos(region[q + 1:], ":") >= 0: continue
+            cond = region[:q]
+            if re.match(r"^\s*!", cond.strip(" ()")) or re.search(r"(?<!!)(?:===|==)\s*(?:null|undefined|false|['\"]['\"])", cond): continue
+        elif both >= 0: cond = region[:both]
+        else: continue
+        inner = cond.strip().strip("()").strip()
+        falsy_keeps_mounted = bool(inner.startswith("!") or re.search(r"(?<!!)(?:===|==)\s*(?:null|undefined|false|['\"]['\"])", inner)
+                                   or re.search(r"\b(?:null|undefined|false|['\"]['\"])\s*(?:===|==)", inner))
+        names = [n for n in dict.fromkeys(re.findall(r"[A-Za-z_$][\w$]*", inner)) if n in states]
+        if names:
+            setters = list(dict.fromkeys(states[n] for n in names))
+            can_unmount = (not falsy_keeps_mounted and "||" not in inner and len(setters) == 1 and
+                           not re.search(r"!==?\s*(?!null\b|undefined\b|false\b|['\"]['\"])\S", inner))
+            return names, setters, can_unmount
+    return [], [], False
 
 
 def check_stale_alert_flags(text: str, name: str) -> list[str]:
-    """Require clearing for shared alerts; scope mount-guarded alert flags."""
+    """Every flag gating a conditional assertive alert must be cleared on
+    every mutation handler's success path — else a successful mutation
+    leaves a stale error visible (and assertively announced)."""
     alerts = []
     for m in _ALERT_FLAG_ROLE.finditer(text):
-        flags = set(re.findall(r"[A-Za-z_$][\w$]*", m.group(1)))
-        flags -= {"true", "false", "null", "undefined", "alert"}
-        guard_names, guard_setter = _mount_guard(text, m.start())
-        alerts.append((flags, guard_names, guard_setter))
-    if not alerts:
-        return []
-
+        flags = set(re.findall(r"[A-Za-z_$][\w$]*", m.group(1))) - {"true", "false", "null", "undefined", "alert"}
+        alerts.append((flags, *_mount_guard(text, m.start())))
     failures = []
     for hname, body in _active_mutation_handlers(text):
         success = _success_region(body)
-        for flags, guard_names, guard_setter in alerts:
-            if guard_names:
-                related = any(
-                    re.search(r"\b" + re.escape(flag) + r"\b", body)
-                    for flag in flags
-                )
-                if guard_setter and re.search(r"\b" + re.escape(guard_setter) + r"\s*\(", body):
-                    related = True
-                if not related:
-                    continue
-
-                if guard_setter:
-                    unmounted = re.search(
-                        r"\b" + re.escape(guard_setter) +
-                        r"\s*\(\s*(?:null|undefined|[\"\'][\"\']|false)\s*\)",
-                        success)
-                    if unmounted:
-                        continue
-
+        for flags, guards, setters, can_unmount in alerts:
+            if guards:
+                if not any(re.search(r"\b" + re.escape(x) + r"\b", body) for x in flags | set(guards) | set(setters)): continue
+                if can_unmount and re.search(r"\b" + re.escape(setters[0]) + r"\s*\(\s*(?:null|undefined|false|[\"'][\"'])\s*\)", success): continue
             for flag in sorted(flags):
-                clear = re.compile(
-                    r"\bset" + flag[0].upper() + re.escape(flag[1:]) +
-                    r"\s*\(\s*false\s*\)")
-                if not clear.search(success):
-                    failures.append(
-                        f"{name}: {hname} mutates state but its success path never "
-                        f"clears '{flag}' — a stale assertive alert can survive a "
-                        f"successful mutation (stale-alert-flag class)")
+                if not re.search(r"\bset" + flag[0].upper() + re.escape(flag[1:]) + r"\s*\(\s*false\s*\)", success):
+                    failures.append(f"{name}: {hname} mutates state but its success path never clears '{flag}' — stale alert")
     return failures
 
 
@@ -176,15 +215,12 @@ def check_file(path: Path) -> AnnouncementResult:
     try:
         text = p.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return AnnouncementResult(
-            passed=False,
-            failures=[f"{p.name}: unreadable/decode failure"],
-        )
+        return AnnouncementResult(False, [f"{p.name}: unreadable/decode failure"])
     failures: list[str] = []
     warnings: list[str] = []
 
     if not _component_has_mutation(text):
-        return AnnouncementResult(True)  # no active user mutations
+        return AnnouncementResult(True)  # no mutations, nothing to announce
 
     has_live = bool(_LIVE_REGION.search(text))
     has_assertive_only = bool(_ASSERTIVE_ONLY.search(text)) and not has_live
