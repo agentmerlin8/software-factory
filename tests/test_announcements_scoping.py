@@ -677,3 +677,47 @@ def test_copilot_round4_outer_parens_typed_arrows_negated_ternary_and_named_inli
   return <div><p role="status">{announcement}</p><p role={rejected ? "alert" : undefined}>err</p></div>;
 }''')
     assert check_file(named_inline_storage).passed
+
+    # 5. Multiline braceless `if (cond)\n setEditingId(null)`, `{ return }` without `;`, and non-JSX dual `addEventListener("focus", fn)`
+    multiline_if = tmp_path / "MultilineIfUnmount.tsx"
+    multiline_if.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>("1");
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSave(keepOpen: boolean) {
+    updateTask("1", "b");
+    setTasks([]);
+    if (!keepOpen)
+      setEditingId(null);
+    setAnnouncement("Saved.");
+  }
+  return <div><p role="status">{announcement}</p>{editingId !== null && (<p role={editRejected ? "alert" : undefined}>err</p>)}</div>;
+}''')
+    assert not check_file(multiline_if).passed
+
+    braced_return = tmp_path / "BracedReturnUnmount.tsx"
+    braced_return.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>("1");
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSave(keepOpen: boolean) {
+    updateTask("1", "b");
+    setTasks([]);
+    setAnnouncement("Saved.");
+    if (keepOpen) { return }
+    setEditingId(null);
+  }
+  return <div><p role="status">{announcement}</p>{editingId !== null && (<p role={editRejected ? "alert" : undefined}>err</p>)}</div>;
+}''')
+    assert not check_file(braced_return).passed
+
+    dom_dual = tmp_path / "DomDualStorage.tsx"
+    dom_dual.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSync() { setTasks(loadTasks()); setAnnouncement("Synced"); }
+  window.addEventListener("storage", handleSync);
+  window.addEventListener("focus", handleSync);
+  return <div><p role="status">{announcement}</p><p role={rejected ? "alert" : undefined}>err</p></div>;
+}''')
+    assert not check_file(dom_dual).passed

@@ -234,20 +234,26 @@ def _declarations(text: str, brace_ends: dict[int, int], user_handlers: bool = F
 
 
 def _passive_callbacks(text: str, brace_ends: dict[int, int]) -> tuple[set[str], list[tuple[int, int]]]:
-    names, spans, bindings = set(), [], set()
-    event_props = [text[m.end() - 1:brace_ends.get(m.end() - 1, m.end())] for m in re.finditer(r"on[A-Z]\w*\s*=\s*\{", text)]
-    for m in re.finditer(r'addEventListener\s*\(\s*["\']storage["\']\s*,', text):
-        cb = _parse_callable(text, m.end(), brace_ends)
+    names, spans, bindings, reg_spans = set(), [], set(), []
+    for m in re.finditer(r'(?:add|remove)EventListener\s*\(\s*["\']storage["\']\s*,', text):
+        is_add = m.group(0).startswith("add")
+        cb = _parse_callable(text, m.end(), brace_ends) if is_add else None
         if cb:
+            reg_spans.append((m.start(), cb[3]))
             if not _STORE_MUTATION.search(cb[1]): spans.append((cb[2], cb[3]))
             bindings |= set(re.findall(r"\b([A-Za-z_$][\w$]*)\s*\(", cb[1]))
         else:
-            arg, _, _ = _expr_span(text, m.end(), brace_ends)
+            arg, a_lo, a_hi = _expr_span(text, m.end(), brace_ends)
+            reg_spans.append((m.start(), a_hi))
             id_m = re.match(r"^([A-Za-z_$][\w$]*)\b", arg)
-            if id_m: bindings.add(id_m.group(1))
+            if is_add and id_m: bindings.add(id_m.group(1))
     for name, body, lo, hi, params, _ in _declarations(text, brace_ends):
-        dual = any(re.search(r"\b" + re.escape(name) + r"\b", ep) for ep in event_props)
-        if (name in bindings or "StorageEvent" in params) and not _STORE_MUTATION.search(body) and not dual:
+        masked = text
+        for s_lo, s_hi in sorted([(lo, hi), *reg_spans], reverse=True):
+            masked = masked[:s_lo] + " " * (s_hi - s_lo) + masked[s_hi:]
+        used_outside = bool(re.search(r"\b" + re.escape(name) + r"\b", masked))
+        pure_storage_param = bool(re.search(r"\bStorageEvent\b", params)) and "|" not in params
+        if (name in bindings or pure_storage_param) and not _STORE_MUTATION.search(body) and not used_outside:
             names.add(name); spans.append((lo, hi))
     return names, spans
 
@@ -289,12 +295,18 @@ def _guaranteed_unmount(success: str, setter: str, unmounts: set[str]) -> bool:
             if hdr == "try" and (depth - 1 == 1 or (depth - 1) in try_depths): try_depths.add(depth)
             stmt_start = i + 1
         elif c == "}":
+            stmt = success[stmt_start:i]
+            if _MUTATION.search(stmt): mut_seen = True
+            if mut_seen and re.search(r"\breturn\b", stmt): return False
             try_depths.discard(depth); depth = max(0, depth - 1); stmt_start = i + 1
         elif pdepth == 0 and c in ";\n":
             stmt = success[stmt_start:i]
             if _MUTATION.search(stmt): mut_seen = True
             if mut_seen and re.search(r"\breturn\b", stmt): return False
-            if stmt.strip() and not stmt.rstrip().endswith(("=>", "&&", "||", "?", ":")): stmt_start = i + 1
+            st = stmt.strip()
+            is_ctrl = (st == "else" or bool(re.match(r"^(?:if|else\s+if|for|while|with)\s*\(.*\)$", st, re.S)))
+            if c == ";" or (st and not is_ctrl and not st.endswith(("=>", "&&", "||", "?", ":"))):
+                stmt_start = i + 1
         i += 1
     return (depth == 1 or depth in try_depths) and not success[stmt_start:target.start()].strip()
 
