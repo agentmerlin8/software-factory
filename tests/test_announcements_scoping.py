@@ -450,3 +450,86 @@ def test_null_or_compound_or_guards_do_not_falsely_unmount_on_falsy_setter(tmp_p
   return <><p role="status">ok</p>{editingId === task.id ? (<p className={editRejected ? "err" : "ok"} role={editRejected ? "alert" : undefined}>err</p>) : (<span/>)}</>;
 }''')
     assert check_file(nested_ternary_prop).passed
+
+
+def test_copilot_round2_callback_and_guard_edge_cases(tmp_path):
+    # 1. Concise inline handler must stop at `}` and NOT borrow sibling button's reset
+    sibling_inline = tmp_path / "SiblingInline.tsx"
+    sibling_inline.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleOther() { setTasks([]); setRejected(false); setAnnouncement("Ok"); }
+  return <div><p role="status">{announcement}</p><p role={rejected ? "alert" : undefined}>err</p><button onClick={() => deleteTask("1")}>Del</button><button onClick={() => setRejected(false)}>Clear</button></div>;
+}''')
+    assert not check_file(sibling_inline).passed
+
+    # 2. Brace inside string literal in StorageEvent callback must not swallow following handler
+    brace_str = tmp_path / "BraceInStorageString.tsx"
+    brace_str.write_text('''export default function App() {
+  const [tasks, setTasks] = useState([]);
+  function handleStorage(event: StorageEvent) {
+    if (event.key === "{") setTasks(loadTasks());
+  }
+  function handleClear() { setTasks([]); }
+  window.addEventListener("storage", handleStorage);
+  return <button onClick={handleClear}>Clear</button>;
+}''')
+    assert not check_file(brace_str).passed
+
+    # 3. Multiline addEventListener("storage",\n syncFn) registration
+    multiline_reg = tmp_path / "MultilineStorage.tsx"
+    multiline_reg.write_text('''export default function App() {
+  const [rejected, setRejected] = useState(false);
+  function syncFromStorage() { setTasks(loadTasks()); }
+  window.addEventListener(
+    "storage",
+    syncFromStorage
+  );
+  return <p role={rejected ? "alert" : undefined}>err</p>;
+}''')
+    assert check_file(multiline_reg).passed
+
+    # 4. Closed descendant .map() inside guarded JSX + strict `editingId !== null` unmount
+    descendant_map = tmp_path / "DescendantMap.tsx"
+    descendant_map.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleSubmit() { addTask("a"); setTasks([]); setAnnouncement("Added"); }
+  function handleSave() { updateTask("1", "b"); setTasks([]); setEditingId(null); setAnnouncement("Saved"); }
+  return (
+    <div>
+      <p role="status">{announcement}</p>
+      {editingId !== null && (
+        <div>
+          <ul>{tasks.map(renderTask)}</ul>
+          <button onClick={handleSave}>Save</button>
+          <p role={editRejected ? "alert" : undefined}>err</p>
+        </div>
+      )}
+    </div>
+  );
+}''')
+    assert check_file(descendant_map).passed
+
+    # 5. Handler bound inside guarded JSX that neither unmounts nor mentions guard/flag must fail
+    subtree_bound = tmp_path / "SubtreeBound.tsx"
+    subtree_bound.write_text('''export default function App() {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editRejected, setEditRejected] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  function handleRename() { updateTask("1", "b"); setTasks([]); setAnnouncement("Renamed"); }
+  return (
+    <div>
+      <p role="status">{announcement}</p>
+      {editingId === task.id && (
+        <form onSubmit={() => handleRename()}>
+          <p role={editRejected ? "alert" : undefined}>err</p>
+        </form>
+      )}
+    </div>
+  );
+}''')
+    r_sub = check_file(subtree_bound)
+    assert not r_sub.passed
+    assert any("handleRename" in f and "editRejected" in f for f in r_sub.failures)
