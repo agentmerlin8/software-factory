@@ -6,10 +6,12 @@ Read path is fail-closed: a missing ledger is an error, never empty BACKLOG.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,11 @@ from . import __version__
 from .ledger import Ledger, LedgerError
 from . import gates, inbox, metrics
 from .dispatch import seal
-from .spec import check_story
+from .spec import check_story, check_decomposition, extract_escalations
+from .spec import DecompositionError, load_decomposition
+from .planning_guard import (READONLY_ROLES, PlanningGuardError,
+                             capture_baseline, verify_unchanged,
+                             save_baseline, load_baseline)
 from .findings import FindingsLog
 from .adapters import hermes
 from .policy import PolicyError, load_policy
@@ -106,6 +112,56 @@ def cmd_metrics(args) -> int:
     else:
         print(text)
     return 0
+
+
+def _write_nofollow(path: Path, data: bytes) -> None:
+    if any(p.is_symlink() for p in (path, *path.parents)): raise OSError(f"refusing symlinked artifact path: {path}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o644)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError(f"artifact is not a regular file: {path}")
+        os.set_blocking(fd, True); os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd); raise
+    with os.fdopen(fd, "wb") as fh: fh.write(data)
+
+@contextlib.contextmanager
+def _pin_ledger(led_path: Path):
+    fd = os.open(led_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try: yield fd, os.fstat(fd)
+    finally: os.close(fd)
+
+def _append_pinned(led_fd: int, led_path: Path, pre_st: os.stat_result, **kw) -> bool:
+    proc_led = Path(f"/proc/self/fd/{led_fd}")
+    try:
+        cur_st = led_path.lstat()
+        ok = not any(p.is_symlink() for p in (led_path, *led_path.parents)) and (cur_st.st_dev, cur_st.st_ino) == (pre_st.st_dev, pre_st.st_ino)
+    except OSError: ok = False
+    if not ok: kw.setdefault("detail", {})["ledger_tampered"], kw["outcome"] = True, "fail"
+    if ok or proc_led.exists(): Ledger(proc_led if proc_led.exists() else led_path).append("dispatch_completed", **kw)
+    return ok
+
+def _check_readonly(baseline: dict | None, baseline_path: Path | None, workdir: Path, detail: dict) -> list[str]:
+    if baseline is None or baseline_path is None: return []
+    detail["readonly_baseline"], v = str(baseline_path), []
+    try:
+        if not (g := verify_unchanged(workdir, baseline)).passed: v.extend(g.violations)
+    except PlanningGuardError as exc: v.append(str(exc))
+    try:
+        if load_baseline(baseline_path) != baseline: v.append("readonly baseline file was modified")
+    except PlanningGuardError as exc: v.append(f"readonly baseline tampered: {exc}")
+    detail["readonly_violation" if v else "readonly_verified"] = v or True
+    return v
+
+def cmd_check_decomp(args) -> int:
+    try:
+        text = load_decomposition(Path(args.path))
+        spec = check_decomposition(text)
+        esc = extract_escalations(text) if spec.passed else []
+    except (DecompositionError, OSError, UnicodeDecodeError) as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr); return 2
+    if not spec.passed:
+        print("REFUSED: " + spec.named_failures(), file=sys.stderr); return 1
+    print(f"PASS: decomposition valid; escalation count={len(esc)}"); return 0
 
 
 def cmd_log_finding(args) -> int:
@@ -200,7 +256,7 @@ def _capture_diff_patch(workdir: Path, sha: str, patch_path: Path) -> bytes:
             if wt.returncode != 0:
                 raise RuntimeError("git diff cached failed")
             patch_bytes = wt.stdout
-    patch_path.write_bytes(patch_bytes)
+    _write_nofollow(patch_path, patch_bytes)
     return patch_bytes
 
 
@@ -234,7 +290,17 @@ def cmd_dispatch(args) -> int:
             return 2
         for w in spec.warnings:
             print(f"warning: {w}", file=sys.stderr)
-    led = Ledger(Path(args.ledger))
+    baseline = None
+    if args.role in READONLY_ROLES and not args.dry_run:
+        try: baseline = capture_baseline(Path(args.workdir))
+        except PlanningGuardError as exc: print(f"REFUSED: {exc}", file=sys.stderr); return 2
+    raw_led = Path(args.ledger)
+    if any(p.is_symlink() for p in (raw_led, *raw_led.parents)):
+        print("REFUSED: symlinked ledger path", file=sys.stderr); return 2
+    led_path = raw_led.resolve()
+    if led_path.exists() and not stat.S_ISREG(led_path.lstat().st_mode):
+        print("REFUSED: ledger path is not a regular file", file=sys.stderr); return 2
+    led = Ledger(led_path)
     pkg = seal(story=args.story, role=args.role, model=route.model,
                instruction=args.instruction, inputs=inputs,
                expected_outputs=args.outputs.split(","),
@@ -244,6 +310,14 @@ def cmd_dispatch(args) -> int:
     pat = re.compile(rf"^{re.escape(args.story)}-{re.escape(args.role)}-(\d+)\.")
     seq = max((int(m.group(1)) for e in dispatch_dir.iterdir() if (m := pat.match(e.name))),
               default=0) + 1 if dispatch_dir.exists() else 1
+    baseline_path = None
+    if baseline is not None:
+        top_root = Path(baseline["top_level"])
+        if dispatch_dir.is_relative_to(top_root) or led_path.is_relative_to(top_root):
+            print("REFUSED: --dispatch-dir and --ledger cannot reside inside read-only workdir", file=sys.stderr); return 2
+        baseline_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.readonly-baseline.json"
+        try: save_baseline(baseline, baseline_path)
+        except PlanningGuardError as exc: print(f"REFUSED: {exc}", file=sys.stderr); return 2
     path = pkg.write(dispatch_dir, seq)
     led.append("dispatch_sealed", story=args.story, role=args.role,
                repo=args.repo, sha=args.sha, model=route.model,
@@ -257,32 +331,35 @@ def cmd_dispatch(args) -> int:
     led.append("dispatch_started", story=args.story, role=args.role,
                model=route.model, detail={"package": str(path),
                                           "provider": route.provider, "model": route.model})
-    try:
-        res = hermes.run(path, model=route.model, workdir=Path(args.workdir),
-                         usage_path=usage_path, toolsets=args.toolsets,
-                         provider=route.provider, timeout_s=args.timeout)
-    except (OSError, hermes.AdapterError) as exc:
-        led.append("dispatch_completed", story=args.story, role=args.role,
-                   model=route.model, outcome="fail",
-                   detail={"error": str(exc), "provider": route.provider, "model": route.model})
-        print(f"REFUSED: {exc}", file=sys.stderr)
-        return 2
-    # persist the dispatch transcript (reviewer verdicts live in stdout)
-    out_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.output.txt"
-    out_path.write_text(res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else ""),
-                        encoding="utf-8")
-    patch_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.diff.patch"
-    detail = {"exit": res.exit_code, "usage": str(usage_path), "output": str(out_path),
-              "provider": route.provider, "model": res.model or route.model}
-    try:
-        detail["diff_patch_bytes"] = len(_capture_diff_patch(Path(args.workdir), args.sha, patch_path))
-        detail["diff_patch"] = str(patch_path)
-    except Exception as exc:
-        detail["diff_patch_error"] = str(exc)
-    led.append("dispatch_completed", story=args.story, role=args.role,
-               model=res.model or route.model, tokens=res.tokens,
-               cost_usd=res.cost_usd, wall_s=res.wall_s,
-               outcome="ok" if res.ok else "fail", detail=detail)
+    with _pin_ledger(led_path) as (led_fd, pre_st):
+        try:
+            res = hermes.run(path, model=route.model, workdir=Path(args.workdir), usage_path=usage_path,
+                             toolsets=args.toolsets, provider=route.provider, timeout_s=args.timeout)
+            if not isinstance(res.usage, dict): raise hermes.AdapterError("usage metadata must be a JSON object")
+            _ = res.model, res.tokens, res.cost_usd
+        except (OSError, UnicodeDecodeError, TypeError, ValueError, AttributeError, hermes.AdapterError) as exc:
+            err_d = {"error": str(exc), "provider": route.provider, "model": route.model}
+            _check_readonly(baseline, baseline_path, Path(args.workdir), err_d)
+            _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role, model=route.model, outcome="fail", detail=err_d)
+            print(f"REFUSED: {exc}", file=sys.stderr); return 2
+        out_path, patch_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.output.txt", dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.diff.patch"
+        detail = {"exit": res.exit_code, "usage": str(usage_path), "output": str(out_path), "provider": route.provider, "model": res.model or route.model}
+        violations = _check_readonly(baseline, baseline_path, Path(args.workdir), detail)
+        try: _write_nofollow(out_path, (res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else "")).encode("utf-8"))
+        except OSError as exc: detail["output_error"] = str(exc)
+        try:
+            detail["diff_patch_bytes"] = len(_capture_diff_patch(Path(args.workdir), args.sha, patch_path))
+            detail["diff_patch"] = str(patch_path)
+        except Exception as exc: detail["diff_patch_error"] = str(exc)
+        if baseline is not None:
+            for v in _check_readonly(baseline, baseline_path, Path(args.workdir), detail):
+                if v not in violations: violations.append(v)
+            if violations: detail["readonly_violation"] = violations; detail.pop("readonly_verified", None)
+        ok_led = _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role, model=res.model or route.model,
+                                tokens=res.tokens, cost_usd=res.cost_usd, wall_s=res.wall_s,
+                                outcome="fail" if (violations or not res.ok) else "ok", detail=detail)
+        if violations or not ok_led:
+            print("REFUSED: " + "; ".join(violations or ["ledger destination tampered"]), file=sys.stderr); return 2
     print(f"exit={res.exit_code} wall={res.wall_s:.1f}s "
           f"tokens={res.tokens} model={res.model}")
     if not res.ok:
@@ -390,6 +467,10 @@ def main(argv: list[str] | None = None) -> int:
     fl.add_argument("--min-count", type=int, default=2)
     fl.add_argument("--out", default=None)
     fl.set_defaults(fn=cmd_findings)
+
+    cd = sub.add_parser("check-decomp", help="validate a Feature DECOMPOSITION.md")
+    cd.add_argument("path")
+    cd.set_defaults(fn=cmd_check_decomp)
 
     dp = sub.add_parser("dispatch")
     dp.add_argument("--ledger", default=str(_default_ledger()))
