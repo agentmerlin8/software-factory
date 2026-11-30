@@ -150,7 +150,12 @@ def test_cli_dispatch_fails_closed_when_planner_or_reviewer_mutates_workdir(tmp_
 
     def symlink_artifacts_to_product_file(pkg_path, **k):
         os.symlink(repo / "tracked.txt", str(pkg_path).replace(".md", ".output.txt"))
-        os.symlink(repo / "tracked.txt", str(pkg_path).replace(".md", ".diff.patch"))
+        os.mkfifo(str(pkg_path).replace(".md", ".diff.patch"))
+        return fake_res
+
+    def symlink_ledger_to_product_file(*a, **k):
+        led.unlink()
+        os.symlink(repo / "tracked.txt", led)
         return fake_res
 
     with mock.patch.object(hermes, "run", side_effect=mutate_then_decode_err):
@@ -167,6 +172,11 @@ def test_cli_dispatch_fails_closed_when_planner_or_reviewer_mutates_workdir(tmp_
     assert len(rows) == len(READONLY_ROLES) + 3
     assert all(r["outcome"] == "fail" and r["detail"].get("readonly_violation") for r in rows[:-1])
     assert rows[-1]["detail"].get("output_error") and rows[-1]["detail"].get("diff_patch_error")
+
+    # Replacing external ledger with symlink to tracked product file mid-run never overwrites product file & exits 2
+    with mock.patch.object(hermes, "run", side_effect=symlink_ledger_to_product_file):
+        assert main([*args, "--role", "reviewer"]) == 2
+    assert (repo / "tracked.txt").read_text() == "base\n"
 
     # Non-git workdir or --dispatch-dir inside workdir fails closed BEFORE sealing/spawning
     non_git = tmp_path / "not_a_repo"
@@ -289,6 +299,11 @@ def test_corrupt_baseline_symlink_chmod_staged_and_gitignore(tmp_path, capsys):
     (repo / ".git" / "info" / "exclude").write_text("sneaky.txt\n")
     (repo / "sneaky.txt").write_text("hidden\n")
     assert not verify_unchanged(repo, ignore_base).passed
+    # Symlinked .git/info/exclude is refused fail-closed
+    (repo / ".git" / "info" / "exclude").unlink()
+    os.symlink(tmp_path / "global_ignore", repo / ".git" / "info" / "exclude")
+    with pytest.raises(PlanningGuardError):
+        capture_baseline(repo)
 
     (repo / ".git").rename(repo / ".git-away")
     with pytest.raises(PlanningGuardError):

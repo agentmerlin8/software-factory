@@ -86,7 +86,9 @@ def capture_baseline(workdir: Path) -> dict:
     if refs.returncode not in (0, 1) or cfg.returncode != 0 or exp.returncode != 0 or (hp.returncode != 0 and refs.stdout.strip()):
         raise PlanningGuardError("cannot determine git HEAD/refs/config")
     ex_p = Path(os.fsdecode(exp.stdout.rstrip(b"\r\n")))
-    ex_b = _entry_digest(ex_p if ex_p.is_absolute() else (root / ex_p)).encode()
+    ex_p = ex_p if ex_p.is_absolute() else (root / ex_p)
+    if ex_p.is_symlink() or ex_p.parent.is_symlink(): raise PlanningGuardError("symlinked git exclude path refused")
+    ex_b = _entry_digest(ex_p).encode()
     head = hp.stdout.strip().decode("ascii", "replace") if hp.returncode == 0 else None
     head_ref = rp.stdout.rstrip(b"\r\n").decode("utf-8", "replace") if rp.returncode == 0 else ""
     stage, vflags, files, others = _git(root, "ls-files", "--stage", "-z"), _git(root, "ls-files", "-v", "-z"), _git(root, "ls-files", "-z"), _git(root, "ls-files", "--others", "--exclude-standard", "-z")
@@ -131,9 +133,15 @@ def load_baseline(path: Path) -> dict:
         if not math.isfinite(val := float(raw)): raise PlanningGuardError(f"non-finite JSON float: {raw}")
         return val
     try:
-        if p.is_symlink() or not stat.S_ISREG(p.lstat().st_mode): raise PlanningGuardError(f"baseline is not a regular file: {p}")
+        if any(a.is_symlink() for a in (p, *p.parents)): raise PlanningGuardError(f"baseline is not a regular file: {p}")
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise PlanningGuardError(f"baseline is not a regular file: {p}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw_txt = fh.read()
         nc = lambda s: (_ for _ in ()).throw(PlanningGuardError(f"invalid JSON constant: {s}"))
-        return _validate(json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=no_dup, parse_float=fin, parse_constant=nc))
+        return _validate(json.loads(raw_txt, object_pairs_hook=no_dup, parse_float=fin, parse_constant=nc))
     except PlanningGuardError: raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc: raise PlanningGuardError(f"corrupt baseline JSON: {exc}") from exc
 

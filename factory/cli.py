@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -113,32 +114,36 @@ def cmd_metrics(args) -> int:
 
 
 def _write_nofollow(path: Path, data: bytes) -> None:
-    if path.is_symlink() or path.parent.is_symlink():
-        raise OSError(f"refusing symlinked artifact path: {path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, flags, 0o644), "wb") as fh:
-        fh.write(data)
+    if any(p.is_symlink() for p in (path, *path.parents)): raise OSError(f"refusing symlinked artifact path: {path}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o644)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd); raise OSError(f"artifact is not a regular file: {path}")
+    os.set_blocking(fd, True); os.ftruncate(fd, 0)
+    with os.fdopen(fd, "wb") as fh: fh.write(data)
 
+def _append_pinned(led_fd: int, led_path: Path, pre_st: os.stat_result, **kw) -> bool:
+    try:
+        proc_led = Path(f"/proc/self/fd/{led_fd}")
+        try:
+            cur_st = led_path.lstat()
+            ok = not any(p.is_symlink() for p in (led_path, *led_path.parents)) and (cur_st.st_dev, cur_st.st_ino) == (pre_st.st_dev, pre_st.st_ino)
+        except OSError: ok = False
+        if not ok: kw.setdefault("detail", {})["ledger_tampered"], kw["outcome"] = True, "fail"
+        if ok or proc_led.exists(): Ledger(proc_led if proc_led.exists() else led_path).append("dispatch_completed", **kw)
+        return ok
+    finally: os.close(led_fd)
 
 def _check_readonly(baseline: dict | None, baseline_path: Path | None, workdir: Path, detail: dict) -> list[str]:
-    if baseline is None or baseline_path is None:
-        return []
-    detail["readonly_baseline"] = str(baseline_path)
-    v: list[str] = []
+    if baseline is None or baseline_path is None: return []
+    detail["readonly_baseline"], v = str(baseline_path), []
     try:
-        g = verify_unchanged(workdir, baseline)
-        if not g.passed:
-            v.extend(g.violations)
-    except PlanningGuardError as exc:
-        v.append(str(exc))
+        if not (g := verify_unchanged(workdir, baseline)).passed: v.extend(g.violations)
+    except PlanningGuardError as exc: v.append(str(exc))
     try:
-        if load_baseline(baseline_path) != baseline:
-            v.append("readonly baseline file was modified")
-    except PlanningGuardError as exc:
-        v.append(f"readonly baseline tampered: {exc}")
+        if load_baseline(baseline_path) != baseline: v.append("readonly baseline file was modified")
+    except PlanningGuardError as exc: v.append(f"readonly baseline tampered: {exc}")
     detail["readonly_violation" if v else "readonly_verified"] = v or True
     return v
-
 
 def cmd_check_decomp(args) -> int:
     try:
@@ -146,13 +151,10 @@ def cmd_check_decomp(args) -> int:
         spec = check_decomposition(text)
         esc = extract_escalations(text) if spec.passed else []
     except (DecompositionError, OSError, UnicodeDecodeError) as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
-        return 2
+        print(f"REFUSED: {exc}", file=sys.stderr); return 2
     if not spec.passed:
-        print("REFUSED: " + spec.named_failures(), file=sys.stderr)
-        return 1
-    print(f"PASS: decomposition valid; escalation count={len(esc)}")
-    return 0
+        print("REFUSED: " + spec.named_failures(), file=sys.stderr); return 1
+    print(f"PASS: decomposition valid; escalation count={len(esc)}"); return 0
 
 
 def cmd_log_finding(args) -> int:
@@ -288,7 +290,15 @@ def cmd_dispatch(args) -> int:
         except PlanningGuardError as exc:
             print(f"REFUSED: {exc}", file=sys.stderr)
             return 2
-    led = Ledger(Path(args.ledger))
+    raw_led = Path(args.ledger)
+    if any(p.is_symlink() for p in (raw_led, *raw_led.parents)):
+        print("REFUSED: symlinked ledger path", file=sys.stderr)
+        return 2
+    led_path = raw_led.resolve()
+    if led_path.exists() and not stat.S_ISREG(led_path.lstat().st_mode):
+        print("REFUSED: ledger path is not a regular file", file=sys.stderr)
+        return 2
+    led = Ledger(led_path)
     pkg = seal(story=args.story, role=args.role, model=route.model,
                instruction=args.instruction, inputs=inputs,
                expected_outputs=args.outputs.split(","),
@@ -301,7 +311,7 @@ def cmd_dispatch(args) -> int:
     baseline_path = None
     if baseline is not None:
         top_root = Path(baseline["top_level"])
-        if dispatch_dir.is_relative_to(top_root) or Path(args.ledger).resolve().is_relative_to(top_root):
+        if dispatch_dir.is_relative_to(top_root) or led_path.is_relative_to(top_root):
             print("REFUSED: --dispatch-dir and --ledger cannot reside inside read-only workdir", file=sys.stderr)
             return 2
         baseline_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.readonly-baseline.json"
@@ -323,6 +333,8 @@ def cmd_dispatch(args) -> int:
     led.append("dispatch_started", story=args.story, role=args.role,
                model=route.model, detail={"package": str(path),
                                           "provider": route.provider, "model": route.model})
+    led_fd = os.open(led_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    pre_st = os.fstat(led_fd)
     try:
         res = hermes.run(path, model=route.model, workdir=Path(args.workdir),
                          usage_path=usage_path, toolsets=args.toolsets,
@@ -333,8 +345,7 @@ def cmd_dispatch(args) -> int:
     except (OSError, UnicodeDecodeError, TypeError, ValueError, AttributeError, hermes.AdapterError) as exc:
         err_d = {"error": str(exc), "provider": route.provider, "model": route.model}
         _check_readonly(baseline, baseline_path, Path(args.workdir), err_d)
-        led.append("dispatch_completed", story=args.story, role=args.role,
-                   model=route.model, outcome="fail", detail=err_d)
+        _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role, model=route.model, outcome="fail", detail=err_d)
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
     out_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.output.txt"
@@ -358,12 +369,12 @@ def cmd_dispatch(args) -> int:
         if violations:
             detail["readonly_violation"] = violations
             detail.pop("readonly_verified", None)
-    led.append("dispatch_completed", story=args.story, role=args.role,
-               model=res.model or route.model, tokens=res.tokens,
-               cost_usd=res.cost_usd, wall_s=res.wall_s,
-               outcome="fail" if (violations or not res.ok) else "ok", detail=detail)
-    if violations:
-        print("REFUSED: " + "; ".join(violations), file=sys.stderr)
+    ok_led = _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role,
+                            model=res.model or route.model, tokens=res.tokens,
+                            cost_usd=res.cost_usd, wall_s=res.wall_s,
+                            outcome="fail" if (violations or not res.ok) else "ok", detail=detail)
+    if violations or not ok_led:
+        print("REFUSED: " + "; ".join(violations or ["ledger destination tampered"]), file=sys.stderr)
         return 2
     print(f"exit={res.exit_code} wall={res.wall_s:.1f}s "
           f"tokens={res.tokens} model={res.model}")
