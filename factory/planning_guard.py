@@ -7,8 +7,7 @@ from pathlib import Path
 READONLY_ROLES = frozenset({"intake", "decomposer", "planner", "plan_reviewer", "reviewer"})
 _DROP_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"}
 
-class PlanningGuardError(ValueError):
-    """Raised when a read-only planning baseline cannot be captured or verified."""
+class PlanningGuardError(ValueError): pass
 
 @dataclass
 class GuardResult:
@@ -19,7 +18,10 @@ class GuardResult:
 
 def _git(cwd: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in _DROP_ENV}
-    return subprocess.run(["git", "--no-optional-locks", *args], cwd=str(cwd), env=env, input=stdin, capture_output=True, timeout=30)
+    try:
+        return subprocess.run(["git", "--no-optional-locks", *args], cwd=str(cwd), env=env, input=stdin, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PlanningGuardError(f"git command failed: {exc}") from exc
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -94,10 +96,7 @@ def capture_baseline(workdir: Path) -> dict:
     wd = Path(workdir)
     if not wd.is_dir():
         raise PlanningGuardError("workdir is missing or not a directory")
-    try:
-        top = _git(wd, "rev-parse", "--show-toplevel")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise PlanningGuardError(f"git rev-parse failed: {exc}") from exc
+    top = _git(wd, "rev-parse", "--show-toplevel")
     if top.returncode != 0 or not top.stdout.strip():
         raise PlanningGuardError("workdir is not inside a git work tree")
     root = Path(os.fsdecode(top.stdout.rstrip(b"\r\n"))).resolve()
@@ -108,12 +107,11 @@ def capture_baseline(workdir: Path) -> dict:
     if refs.returncode not in (0, 1) or cfg.returncode != 0 or exp.returncode != 0 or (hp.returncode != 0 and refs.stdout.strip()):
         raise PlanningGuardError("cannot determine git HEAD/refs/config")
     ex_p = Path(os.fsdecode(exp.stdout.rstrip(b"\r\n")))
-    ex_p = ex_p if ex_p.is_absolute() else (root / ex_p)
-    ex_b = _entry_digest(ex_p).encode()
+    ex_b = _entry_digest(ex_p if ex_p.is_absolute() else (root / ex_p)).encode()
     head = hp.stdout.strip().decode("ascii", "replace") if hp.returncode == 0 else None
     head_ref = rp.stdout.rstrip(b"\r\n").decode("utf-8", "replace") if rp.returncode == 0 else ""
-    stage, files, others = _git(root, "ls-files", "--stage", "-z"), _git(root, "ls-files", "-z"), _git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    if stage.returncode != 0 or files.returncode != 0 or others.returncode != 0:
+    stage, vflags, files, others = _git(root, "ls-files", "--stage", "-z"), _git(root, "ls-files", "-v", "-z"), _git(root, "ls-files", "-z"), _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if stage.returncode != 0 or vflags.returncode != 0 or files.returncode != 0 or others.returncode != 0:
         raise PlanningGuardError("cannot snapshot git worktree files")
     t_raw, u_raw = [r for r in files.stdout.split(b"\0") if r], [r for r in others.stdout.split(b"\0") if r]
     tracked = {_key(r): _entry_digest(root / os.fsdecode(r)) for r in t_raw}
@@ -121,13 +119,13 @@ def capture_baseline(workdir: Path) -> dict:
     _scan_extras(root, set(t_raw), set(u_raw), tracked, untracked)
     return {"schema": 1, "top_level": str(root), "head": head, "head_ref": head_ref,
             "refs_sha256": _sha256(refs.stdout + b"\0" + cfg.stdout + b"\0" + ex_b),
-            "index_sha256": _sha256(stage.stdout), "tracked": tracked, "untracked": untracked}
+            "index_sha256": _sha256(stage.stdout + b"\0" + vflags.stdout), "tracked": tracked, "untracked": untracked}
 
 def _validate(b: object) -> dict:
     req = ("top_level", "head_ref", "refs_sha256", "index_sha256")
     if not isinstance(b, dict) or type(b.get("schema")) is not int or b.get("schema") != 1:
         raise PlanningGuardError("invalid baseline schema")
-    if any(not isinstance(b.get(k), str) for k in req) or not isinstance(b.get("head"), (str, type(None))):
+    if "head" not in b or any(not isinstance(b.get(k), str) for k in req) or not isinstance(b["head"], (str, type(None))):
         raise PlanningGuardError("invalid baseline metadata")
     for k in ("tracked", "untracked"):
         if not isinstance(v := b.get(k), dict) or not all(isinstance(a, str) and isinstance(z, str) for a, z in v.items()):

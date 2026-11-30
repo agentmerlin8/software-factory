@@ -112,15 +112,22 @@ def cmd_metrics(args) -> int:
     return 0
 
 
-def _check_readonly(baseline_path: Path | None, workdir: Path, detail: dict) -> list[str]:
-    if baseline_path is None:
+def _check_readonly(baseline: dict | None, baseline_path: Path | None, workdir: Path, detail: dict) -> list[str]:
+    if baseline is None or baseline_path is None:
         return []
     detail["readonly_baseline"] = str(baseline_path)
+    v: list[str] = []
     try:
-        g = verify_unchanged(workdir, load_baseline(baseline_path))
-        v = [] if g.passed else g.violations
+        g = verify_unchanged(workdir, baseline)
+        if not g.passed:
+            v.extend(g.violations)
     except PlanningGuardError as exc:
-        v = [str(exc)]
+        v.append(str(exc))
+    try:
+        if load_baseline(baseline_path) != baseline:
+            v.append("readonly baseline file was modified")
+    except PlanningGuardError as exc:
+        v.append(f"readonly baseline tampered: {exc}")
     detail["readonly_violation" if v else "readonly_verified"] = v or True
     return v
 
@@ -312,26 +319,27 @@ def cmd_dispatch(args) -> int:
         res = hermes.run(path, model=route.model, workdir=Path(args.workdir),
                          usage_path=usage_path, toolsets=args.toolsets,
                          provider=route.provider, timeout_s=args.timeout)
-    except (OSError, hermes.AdapterError) as exc:
+    except (OSError, UnicodeDecodeError, hermes.AdapterError) as exc:
         err_d = {"error": str(exc), "provider": route.provider, "model": route.model}
-        _check_readonly(baseline_path, Path(args.workdir), err_d)
+        _check_readonly(baseline, baseline_path, Path(args.workdir), err_d)
         led.append("dispatch_completed", story=args.story, role=args.role,
                    model=route.model, outcome="fail", detail=err_d)
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
-    # persist the dispatch transcript (reviewer verdicts live in stdout)
     out_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.output.txt"
-    out_path.write_text(res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else ""),
-                        encoding="utf-8")
     patch_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.diff.patch"
     detail = {"exit": res.exit_code, "usage": str(usage_path), "output": str(out_path),
               "provider": route.provider, "model": res.model or route.model}
+    violations = _check_readonly(baseline, baseline_path, Path(args.workdir), detail)
+    try:
+        out_path.write_text(res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else ""), encoding="utf-8")
+    except OSError as exc:
+        detail["output_error"] = str(exc)
     try:
         detail["diff_patch_bytes"] = len(_capture_diff_patch(Path(args.workdir), args.sha, patch_path))
         detail["diff_patch"] = str(patch_path)
     except Exception as exc:
         detail["diff_patch_error"] = str(exc)
-    violations = _check_readonly(baseline_path, Path(args.workdir), detail)
     led.append("dispatch_completed", story=args.story, role=args.role,
                model=res.model or route.model, tokens=res.tokens,
                cost_usd=res.cost_usd, wall_s=res.wall_s,

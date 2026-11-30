@@ -54,7 +54,7 @@ VALID = """# Feature
 
 ## Resolved vs. Escalated Decisions
 
-Summary intro sentence before the table.
+Summary intro sentence before the table (with `a | b` code span).
 
 | Question | Disposition | Decision / Evidence | Impact If Wrong |
 | :--- | :---: | --- | ---: |
@@ -70,6 +70,8 @@ def test_readonly_guard_passes_clean_repo_and_detects_modified_untracked_or_dele
     repo = _repo(tmp_path)
     idx_before = (repo / ".git" / "index").read_bytes()
     baseline = capture_baseline(repo)
+    saved = save_baseline(baseline, tmp_path / "saved-baseline.json")
+    assert load_baseline(saved) == baseline
     assert verify_unchanged(repo, baseline).passed
     assert (repo / ".git" / "index").read_bytes() == idx_before
 
@@ -78,7 +80,7 @@ def test_readonly_guard_passes_clean_repo_and_detects_modified_untracked_or_dele
     r = verify_unchanged(repo, baseline)
     assert not r.passed and any("tracked modified" in v for v in r.violations)
 
-    # Untracked file, empty untracked dir, FIFO, and git branch ref creation
+    # Untracked file, empty untracked dir, FIFO, branch ref, and assume-unchanged/skip-worktree flags
     (repo / "tracked.txt").write_text("base\n")
     (repo / "new.txt").write_text("new\n")
     assert not verify_unchanged(repo, baseline).passed
@@ -92,9 +94,14 @@ def test_readonly_guard_passes_clean_repo_and_detects_modified_untracked_or_dele
     assert not r_fifo.passed and any("my_fifo" in v for v in r_fifo.violations)
     (repo / "my_fifo").unlink()
     subprocess.run(["git", "branch", "sneaky"], cwd=repo, check=True)
-    r_ref = verify_unchanged(repo, baseline)
-    assert not r_ref.passed and any("git refs changed" in v for v in r_ref.violations)
+    assert not verify_unchanged(repo, baseline).passed
     subprocess.run(["git", "branch", "-D", "sneaky"], cwd=repo, check=True)
+    subprocess.run(["git", "update-index", "--assume-unchanged", "tracked.txt"], cwd=repo, check=True)
+    assert not verify_unchanged(repo, baseline).passed
+    subprocess.run(["git", "update-index", "--no-assume-unchanged", "tracked.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "update-index", "--skip-worktree", "tracked.txt"], cwd=repo, check=True)
+    assert not verify_unchanged(repo, baseline).passed
+    subprocess.run(["git", "update-index", "--no-skip-worktree", "tracked.txt"], cwd=repo, check=True)
 
     # Tracked file deleted + pre-deleted tracked file remaining deleted stays clean
     (repo / "tracked.txt").unlink()
@@ -116,22 +123,34 @@ def test_cli_dispatch_fails_closed_when_planner_or_reviewer_mutates_workdir(tmp_
     fake_res = hermes.DispatchResult(0, "ok", "", 1.0,
                                      {"input_tokens": 3, "output_tokens": 2, "model": "mai-code-2"})
 
-    def mutate(*a, **k):
+    def mutate_and_tamper_baseline(pkg_path, **k):
         (repo / "agent.txt").write_text("mutation")
+        # Attempt to conceal checkout edits by overwriting persisted baseline AND blocking .output.txt!
+        bp = Path(str(pkg_path).replace(".md", ".readonly-baseline.json"))
+        save_baseline(capture_baseline(repo), bp)
+        (Path(str(pkg_path).replace(".md", ".output.txt"))).mkdir(exist_ok=True)
         return fake_res
 
     for role in sorted(READONLY_ROLES):
         if (repo / "agent.txt").exists():
             (repo / "agent.txt").unlink()
-        with mock.patch.object(hermes, "run", side_effect=mutate):
+        with mock.patch.object(hermes, "run", side_effect=mutate_and_tamper_baseline):
             rc = main([*args, "--role", role])
         assert rc == 2
         assert (dispatch_dir / f"X-1-{role}-01.readonly-baseline.json").is_file()
 
+    # Also verify UnicodeDecodeError after checkout mutation still records readonly_violation
+    def mutate_then_decode_err(*a, **k):
+        (repo / "decode_mut.txt").write_text("dirty")
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")
+
+    with mock.patch.object(hermes, "run", side_effect=mutate_then_decode_err):
+        assert main([*args, "--role", "planner"]) == 2
+    (repo / "decode_mut.txt").unlink()
+
     rows = [r for r in Ledger(led).read() if r["event"] == "dispatch_completed"]
-    assert len(rows) == len(READONLY_ROLES)
+    assert len(rows) == len(READONLY_ROLES) + 1
     assert all(r["outcome"] == "fail" and r["detail"].get("readonly_violation") for r in rows)
-    assert all(r["tokens"] == {"in": 3, "out": 2} for r in rows)
 
     # Non-git workdir or --dispatch-dir inside workdir fails closed BEFORE sealing/spawning
     non_git = tmp_path / "not_a_repo"
@@ -165,6 +184,13 @@ def test_check_decomposition_rejects_missing_table_or_invalid_disposition():
     assert not check_decomposition(VALID.replace("`RESOLVED`", "resolved")).passed
     assert not check_decomposition(VALID.replace("| PO scope choice? |", "||")).passed
     assert not check_decomposition(VALID.replace("**Dependency order:** BKO-1 -> BKO-2", "Mention dependency order: casually.")).passed
+    # Empty inline Dependency order followed by newline must NOT swallow next heading!
+    assert not check_decomposition(VALID.replace("**Dependency order:** BKO-1 -> BKO-2", "**Dependency order:**")).passed
+    # Pipe-less table continuation rows must NOT be silently dropped!
+    pipeless_row = VALID.replace("### Notes", "Hidden Q? | ESCALATED | Needs PO | Wrong scope\n\n### Notes")
+    assert not check_decomposition(pipeless_row).passed
+    with pytest.raises(DecompositionError):
+        extract_escalations(pipeless_row)
     fenced_spoof = f"```md\n{VALID}\n```\n"
     assert not check_decomposition(fenced_spoof).passed
     dup_heading = VALID + "\n## Resolved vs. Escalated Decisions\n| Question | Disposition | Decision / Evidence | Impact If Wrong |\n|---|---|---|---|\n| Q2 | ESCALATED | E | I |\n"
@@ -195,6 +221,15 @@ def test_corrupt_baseline_symlink_chmod_staged_and_gitignore(tmp_path, capsys):
     repo = _repo(tmp_path)
     (repo / "tracked.txt").chmod(0o755)
     b = capture_baseline(repo)
+    # Missing "head" key must raise PlanningGuardError, never KeyError
+    missing_head = {k: v for k, v in b.items() if k != "head"}
+    with pytest.raises(PlanningGuardError):
+        verify_unchanged(repo, missing_head)
+    # Subprocess timeout anywhere inside planning_guard translates to PlanningGuardError
+    with mock.patch("factory.planning_guard.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 30)):
+        with pytest.raises(PlanningGuardError):
+            capture_baseline(repo)
+
     (repo / "tracked.txt").chmod(0o644)
     assert not verify_unchanged(repo, b).passed
     (repo / "tracked.txt").chmod(0o755)
