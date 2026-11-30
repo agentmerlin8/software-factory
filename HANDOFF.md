@@ -2,11 +2,12 @@
 
 **For a fresh session picking up remotely. Read this first, then the docs.**
 
-> **SKEL-1 is IN FLIGHT** — TOD-1 merged with Copilot approval; TOD-2 next.
-> Read `HANDOFF-SKEL1.md` for the live experiment state and the gates built
-> during the review loop. OC-17 (Copilot approval required, <5 review rounds,
-> PR-size budget) was ratified 2026-11-15.
-Last updated: 2026-11-14 · repo HEAD `97d6ddd` · `main` == `origin/main`, clean.
+> **FTR-BKO (#13: OSS Bake-Off Factory Improvements) is IN FLIGHT (3 of 5 merged):**
+> - **Merged:** `BKO-1` (#14, PR #19 @ `d063eb4`), `BKO-2` (#15, PR #20 @ `3571bae`), `BKO-3` (#16, PR #21 @ `beefd4b`). Suite: `280 passed, 8 skipped`. `CHARTER.md`, `prove_new_tests`, and `check_untouched_tests` are LIVE on `main`!
+> - **Next up:** **`BKO-4` (#17)** (`runs/ftr-bko/stories/BKO-4.md`), followed by **`BKO-5` (#18)** (`runs/ftr-bko/stories/BKO-5.md`).
+> - **Execution loop (ratified 2026-11-29):** Native Hermes dispatch loops (`--provider copilot`, `mai-code-2-flash` coder + `gemini-4-carbon --reasoning low` cross-family reviewer), isolated worktree off `origin/main`, live `gates.pre_review(..., allow_policy_edit=True, pending_review_count=<N>, test_cmd=[PYTEST, '-q'])`, small PRs (`<=400` product lines, aim `<=180`), Copilot review requested & converged (`workspace.json`: `copilot_review=required`, `human_merge=true`).
+> - **Ledger & specs:** `runs/ftr-bko/ledger.jsonl` and `runs/ftr-bko/stories/{DECOMPOSITION,BKO-1..5}.md`.
+Last updated: 2026-11-30 · `BKO-3` merged @ `beefd4b` · `main` == `origin/main`, clean.
 
 ## 0. Cold start (do this before anything else)
 
@@ -96,16 +97,17 @@ Obsidian renders beyond one status file. Full vision = north star, post-v1.
 
 | Issue | Item | Status | Stage | Next |
 |---|---|---|---|---|
-| #3 | SKEL-1 walking skeleton + control arm | In Progress | Coding | TOD-1 merged (11 rounds, Copilot APPROVED); TOD-2 next — see HANDOFF-SKEL1.md |
-| #4 | SKEL-2 intake spike | Backlog | Planning | highest product risk |
-| #5 | SKEL-3 controller-writer security | Backlog | Planning | |
-| #6 | SKEL-4 merge protocol | Backlog | Planning | verify via EXP-1 first |
-| #7 | SKEL-5 measurement + seeded-defect | Backlog | Planning | |
-| #8 | EXP-1 squash equivalence on a real PR | Done | Done | verified 2026-11-14; see docs/experiments/ |
-| #9 | EXP-2 throwaway-repo plan check | Done | Done | verified 2026-11-14; see docs/experiments/ |
-| #1, #2 | Fable reviews 1 & 2 | Done | Done | dispositioned |
+| #13 | FTR-BKO: Fold 5 OSS Bake-Off Improvements | In Progress | Coding | 3 of 5 merged (`BKO-1..3`); `BKO-4` (#17) next |
+| #14 | BKO-1: Announcement gate scoping (`OWN-1`) | Done | Done | Merged PR #19 @ `d063eb4` |
+| #15 | BKO-2: Git-revert test proof & untouched tests (`ADDY-1`) | Done | Done | Merged PR #20 @ `3571bae` |
+| #16 | BKO-3: Repository Charter `CHARTER.md` (`ADDY-2`) | Done | Done | Merged PR #21 @ `beefd4b` (4 rounds < 5 target) |
+| #17 | BKO-4: Role-to-model routing & `diff.patch` bundles (`FAB-1`) | Backlog | Planning | **NEXT ACTION** (`runs/ftr-bko/stories/BKO-4.md`) |
+| #18 | BKO-5: Read-only planning guard & decision table (`DRC-1`) | Backlog | Planning | After `BKO-4` (`runs/ftr-bko/stories/BKO-5.md`) |
+| #12 | PROD-1: Factory dashboard | In Progress | Merging | `DSH-5` PR #5 open in `agentmerlin8/factory-dashboard` |
+| #3–#9 | v1 Walking Skeleton (`SKEL-1..5`, `EXP-1..2`) | Done | Done | Complete 2026-11-15; all 3 hypotheses proven |
 
-**Recommended next action:** build SKEL-1 (walking skeleton + control arm).
+**Recommended next action:** Execute **`BKO-4` (#17)** (`runs/ftr-bko/stories/BKO-4.md`), then **`BKO-5` (#18)** (`runs/ftr-bko/stories/BKO-5.md`).
+Note on board sync: `.github/workflows/auto-add-to-board.yml` currently references retired `BOARD_PAT`, so update Project #5 (`PVT_kwDOFE6csM4Brohy`) item `Status` and `Stage` fields directly via `gh api graphql` at each stage transition.
 EXP-1/EXP-2/EXP-3 are DONE (2026-11-14) — results in `docs/experiments/`.
 Key findings that shape the build: (a) repo is now PUBLIC (Randy's call) —
 public+Free unlocks branch protection/rulesets/strict up-to-date gate
