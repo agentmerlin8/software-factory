@@ -276,3 +276,50 @@ def test_copilot_round1_edge_cases(tmp_path):
     (repo / ".git" / "index.lock").unlink(missing_ok=True)
     assert locked.verdict == "inconclusive"
     assert "restoration failed" in locked.detail
+
+
+def test_copilot_round2_scoping_symlink_pgid_and_large_ignored_snapshot(tmp_path):
+    # 1. Pre-existing `tests` directory selector in test_cmd must NOT mask a tautological new test (4733967805)
+    repo = tmp_path / "scope_repo"
+    repo.mkdir()
+    _init(repo)
+    (repo / ".gitignore").write_text("big.bin\n__pycache__/\n")
+    (repo / "impl.py").write_text("VAL = 1\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_existing.py").write_text(
+        "import impl\ndef test_existing():\n    assert impl.VAL == 2\n"
+    )
+    _commit(repo, "base")
+
+    # Symlink outside repo to ensure mtime step-back never touches external target (4733967849)
+    ext_target = tmp_path / "external.py"
+    ext_target.write_text("EXT = 1\n")
+    orig_ext_mtime = ext_target.stat().st_mtime_ns
+
+    (repo / "impl.py").write_text("VAL = 2\n")
+    (repo / "link_mod.py").symlink_to(ext_target)
+    (repo / "tests" / "test_taut.py").write_text("def test_taut(): assert True\n")
+    _commit(repo, "tautological new test")
+
+    # >2MB ignored file preserved via disk snapshot (4733967835)
+    big_bytes = b"Z" * 2_100_000
+    (repo / "big.bin").write_bytes(big_bytes)
+
+    # Even though `tests` is in test_cmd (and test_existing.py would fail on VAL==1),
+    # _scoped_test_cmd strips `tests` and runs ONLY changed `tests/test_taut.py` -> catches tautology!
+    taut_res = prove_new_tests(repo, "HEAD~1", [sys.executable, "-m", "pytest", "tests", "-q"])
+    assert taut_res.verdict == "test-passed-without-fix"
+    assert ext_target.stat().st_mtime_ns == orig_ext_mtime
+    assert (repo / "big.bin").read_bytes() == big_bytes
+
+    # 2. Child worker process group killed before tree restoration on timeout
+    worker_script = (
+        "import subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2); open(\"impl.py\", \"w\").write(\"LATE\\\\n\")']); "
+        "time.sleep(10)"
+    )
+    t_res = prove_new_tests(repo, "HEAD~1", [sys.executable, "-c", worker_script], timeout_s=1)
+    assert t_res.verdict == "inconclusive"
+    import time as _time
+    _time.sleep(2.3)
+    assert (repo / "impl.py").read_text() == "VAL = 2\n"

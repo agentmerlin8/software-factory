@@ -32,6 +32,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -56,14 +57,29 @@ def _run(cmd: list[str], workdir: Path, timeout_s: int = 600,
          env: dict[str, str] | None = None) -> tuple[int, str]:
     if not cmd:
         return 127, "empty command"
+    proc = None
     try:
-        p = subprocess.run(cmd, cwd=str(workdir), capture_output=True,
-                           text=True, timeout=timeout_s, env=env)
-        return p.returncode, (p.stdout or "") + (p.stderr or "")
+        proc = subprocess.Popen(
+            cmd, cwd=str(workdir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env, start_new_session=True)
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, (out or "") + (err or "")
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.communicate()
         return 124, "timeout"
     except OSError as exc:
         return 127, str(exc)
+    finally:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def _failed_names(out: str) -> list[str]:
@@ -457,11 +473,12 @@ def _diff_entries(workdir: Path, base: str) -> tuple[str | None, list[tuple[str,
     return merge_base, entries, None
 
 
-def _ignored_snapshot(workdir: Path) -> dict[str, bytes | None]:
-    rc, out, _ = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+def _ignored_snapshot(workdir: Path, snap_root: Path) -> tuple[set[str] | None, str | None]:
+    rc, out, err = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
     if rc != 0:
-        return {}
-    snap: dict[str, bytes | None] = {}
+        detail = err.decode(errors="replace").strip() or "failed to enumerate ignored files"
+        return None, f"misconfigured: {detail[-200:]}"
+    saved: set[str] = set()
     for raw in out.split(b"\0"):
         if not raw:
             continue
@@ -469,14 +486,22 @@ def _ignored_snapshot(workdir: Path) -> dict[str, bytes | None]:
         if rel.startswith(_HEAVY_IGNORED):
             continue
         fp = workdir / rel
+        dst = snap_root / rel
         try:
-            snap[rel] = fp.read_bytes() if fp.is_file() and fp.stat().st_size <= 2_000_000 else None
-        except OSError:
-            snap[rel] = None
-    return snap
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if fp.is_symlink():
+                os.symlink(os.readlink(fp), dst)
+            elif fp.is_file():
+                shutil.copy2(fp, dst)
+            else:
+                return None, f"misconfigured: unsupported ignored entry {rel}"
+            saved.add(rel)
+        except OSError as exc:
+            return None, f"misconfigured: could not snapshot ignored file {rel}: {exc}"
+    return saved, None
 
 
-def _restore_tree(workdir: Path, ignored_snap: dict[str, bytes | None],
+def _restore_tree(workdir: Path, saved_ignored: set[str], snap_root: Path,
                   patch_bytes: bytes | None = None) -> str | None:
     ap_rc = _git_bytes(workdir, ["apply", "--binary"], stdin=patch_bytes)[0] if patch_bytes else 1
     st_rc, st_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
@@ -487,29 +512,63 @@ def _restore_tree(workdir: Path, ignored_snap: dict[str, bytes | None],
         if r_rc != 0 or c_rc != 0 or v_rc != 0 or v_out.strip():
             msg = (r_err or c_err).decode(errors="replace").strip() or "dirty status remained"
             return f"working tree restoration failed: {msg[-200:]}"
-    rc, cur_out, _ = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
-    if rc == 0:
-        cur = {r.decode(errors="replace") for r in cur_out.split(b"\0") if r and not r.decode(errors="replace").startswith(_HEAVY_IGNORED)}
-        for added_rel in sorted(cur - set(ignored_snap), reverse=True):
-            fp = workdir / added_rel
-            try:
-                fp.unlink(missing_ok=True)
-                par = fp.parent
-                while par != workdir and par.exists() and not any(par.iterdir()):
-                    par.rmdir()
-                    par = par.parent
-            except OSError:
-                return f"working tree restoration failed: could not remove {added_rel}"
-    for rel, content in ignored_snap.items():
-        if content is not None:
-            fp = workdir / rel
-            try:
-                if not fp.exists() or fp.read_bytes() != content:
-                    fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_bytes(content)
-            except OSError:
-                return f"working tree restoration failed: could not restore {rel}"
+    rc, cur_out, cur_err = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+    if rc != 0:
+        detail = cur_err.decode(errors="replace").strip() or "failed to enumerate ignored files"
+        return f"working tree restoration failed: {detail[-200:]}"
+    cur = {r.decode(errors="replace") for r in cur_out.split(b"\0")
+           if r and not r.decode(errors="replace").startswith(_HEAVY_IGNORED)}
+    for added_rel in sorted(cur - saved_ignored, reverse=True):
+        fp = workdir / added_rel
+        try:
+            fp.unlink(missing_ok=True)
+            par = fp.parent
+            while par != workdir and par.exists() and not any(par.iterdir()):
+                par.rmdir()
+                par = par.parent
+        except OSError:
+            return f"working tree restoration failed: could not remove {added_rel}"
+    for rel in sorted(saved_ignored):
+        src = snap_root / rel
+        fp = workdir / rel
+        try:
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_symlink():
+                if fp.exists() or fp.is_symlink():
+                    fp.unlink()
+                os.symlink(os.readlink(src), fp)
+            else:
+                if fp.is_symlink():
+                    fp.unlink()
+                shutil.copy2(src, fp)
+        except OSError:
+            return f"working tree restoration failed: could not restore {rel}"
     return None
+
+
+def _scoped_test_cmd(base_cmd: list[str], workdir: Path, runnable_tests: list[str]) -> list[str]:
+    """Strip pre-existing positional file/dir test selectors from `base_cmd` so
+    only `runnable_tests` execute during proof."""
+    from .pr_size import DiffStat
+    kept: list[str] = []
+    i = 0
+    val_flags = {"-m", "-c", "-k", "-o", "-p", "--rootdir", "--confcutdir", "--config", "-t"}
+    runner_words = {"npx", "pnpm", "yarn", "bun", "vitest", "jest", "pytest", "py.test", "run", "exec", "dlx"}
+    while i < len(base_cmd):
+        tok = base_cmd[i]
+        if i == 0:
+            kept.append(tok); i += 1; continue
+        if tok in val_flags and i + 1 < len(base_cmd):
+            kept.extend([tok, base_cmd[i + 1]]); i += 2; continue
+        if tok.startswith("-"):
+            kept.append(tok); i += 1; continue
+        target = tok.split("::", 1)[0]
+        if tok in runner_words and not DiffStat(target, 0, 0).is_test and target not in {"test", "tests"}:
+            kept.append(tok); i += 1; continue
+        if (workdir / target).exists() or DiffStat(target, 0, 0).is_test or target in {"test", "tests"}:
+            i += 1; continue
+        kept.append(tok); i += 1
+    return [*kept, *runnable_tests]
 
 
 def check_untouched_tests(workdir: Path, base: str,
@@ -551,9 +610,14 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
     if p_rc != 0 or not patch_bytes:
         return MutationResult("misconfigured", False, False, "failed to build non-test diff")
     base_cmd = list(test_cmd) if test_cmd is not None else ["npx", "vitest", "run"]
-    run_cmd = [*base_cmd, *[tf for tf in runnable_tests if tf not in base_cmd]]
-    ignored_snap = _ignored_snapshot(workdir)
+    if not base_cmd:
+        return MutationResult("misconfigured", False, False, "empty test command")
+    run_cmd = _scoped_test_cmd(base_cmd, workdir, runnable_tests)
     with tempfile.TemporaryDirectory() as cache_td:
+        snap_root = Path(cache_td) / "ignored_snap"
+        saved_ignored, snap_err = _ignored_snapshot(workdir, snap_root)
+        if snap_err or saved_ignored is None:
+            return MutationResult("misconfigured", False, False, snap_err or "ignored snapshot failed")
         p_cache = shlex.quote(str(Path(cache_td) / "pytest"))
         iso_env = {
             **os.environ,
@@ -569,13 +633,16 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
             reverted = True
             for rel in non_test_paths:
                 fp = workdir / rel
-                if fp.is_file():
-                    st = fp.stat()
-                    os.utime(fp, ns=(st.st_atime_ns, st.st_mtime_ns - 2_000_000_000))
+                if not fp.is_symlink() and fp.is_file():
+                    try:
+                        st = fp.stat()
+                        os.utime(fp, ns=(st.st_atime_ns, st.st_mtime_ns - 2_000_000_000))
+                    except OSError:
+                        pass
             m_code, m_out = _run(run_cmd, workdir, timeout_s, env=iso_env)
         finally:
             if reverted:
-                restore_err = _restore_tree(workdir, ignored_snap, patch_bytes)
+                restore_err = _restore_tree(workdir, saved_ignored, snap_root, patch_bytes)
         if restore_err:
             return MutationResult("inconclusive", False, False, restore_err)
         if m_code == 124:
@@ -586,7 +653,7 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
         try:
             f_code, _ = _run(run_cmd, workdir, timeout_s, env=iso_env)
         finally:
-            f_restore_err = _restore_tree(workdir, ignored_snap)
+            f_restore_err = _restore_tree(workdir, saved_ignored, snap_root)
         if f_restore_err:
             return MutationResult("inconclusive", m_code != 0, False, f_restore_err)
     if f_code != 0:
