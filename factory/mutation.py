@@ -28,8 +28,13 @@ a deletion mutant and require the suite to kill it.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import shutil
+import signal
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -37,7 +42,7 @@ from typing import Callable
 
 @dataclass
 class MutationResult:
-    verdict: str            # verified | test-too-weak | test-broken | inconclusive
+    verdict: str            # verified | test-too-weak | test-broken | test-passed-without-fix | misconfigured | inconclusive
     mutant_failed: bool
     fixed_passed: bool
     detail: str = ""
@@ -48,15 +53,35 @@ class MutationResult:
         return self.verdict == "verified"
 
 
-def _run(cmd: list[str], workdir: Path, timeout_s: int = 600) -> tuple[int, str]:
+def _run(cmd: list[str], workdir: Path, timeout_s: int = 600,
+         env: dict[str, str] | None = None) -> tuple[int, str]:
+    if not cmd:
+        return 127, "empty command"
+    proc = None
     try:
-        p = subprocess.run(cmd, cwd=str(workdir), capture_output=True,
-                           text=True, timeout=timeout_s)
-        return p.returncode, (p.stdout or "") + (p.stderr or "")
+        proc = subprocess.Popen(
+            cmd, cwd=str(workdir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env, start_new_session=True)
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, (out or "") + (err or "")
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                # Process already exited before killpg
+                proc.kill()
+            proc.communicate()
         return 124, "timeout"
-    except FileNotFoundError as exc:
+    except OSError as exc:
         return 127, str(exc)
+    finally:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                # Process group already exited and was reaped
+                pass
 
 
 def _failed_names(out: str) -> list[str]:
@@ -401,3 +426,302 @@ def verify_regression(workdir: Path, *, mutate: Callable[[], None],
         "inconclusive", False, False,
         f"test failed on both (mutant={mutant_code}, fixed={fixed_code}); "
         f"check the suite baseline first")
+
+
+_DOC_OR_CFG = re.compile(
+    r"(\.(md|rst|txt|adoc|json|ya?ml|toml|ini|cfg|conf|lock|env|gitignore|"
+    r"dockerignore|editorconfig|csv|svg|png|jpg|jpeg|gif|ico)$|"
+    r"(^|/)(LICENSE|README|CHANGELOG|OWNERS|CODEOWNERS)(\.[^/]*)?$)", re.I)
+_RUNNABLE_TEST = re.compile(
+    r"(\.(test|spec)\.[cm]?[jt]sx?$|(^|/)__tests__/.*\.[cm]?[jt]sx?$|"
+    r"(^|/)test_[^/]*\.py$|_test\.py$)", re.I)
+_HEAVY_IGNORED = (".venv/", "venv/", "node_modules/", ".git/")
+
+
+def _git_bytes(workdir: Path, args: list[str], stdin: bytes | None = None) -> tuple[int, bytes, bytes]:
+    try:
+        p = subprocess.run(["git", *args], cwd=str(workdir), input=stdin, capture_output=True)
+        return p.returncode, p.stdout, p.stderr
+    except OSError as exc:
+        return 127, b"", str(exc).encode(errors="replace")
+
+
+def _diff_entries(workdir: Path, base: str) -> tuple[str | None, list[tuple[str, list[str]]], str | None]:
+    if not base or base.startswith("-"):
+        return None, [], "misconfigured: invalid base ref"
+    rc, out, err = _git_bytes(workdir, ["rev-parse", "--is-inside-work-tree"])
+    if rc != 0 or out.strip() != b"true":
+        detail = err.decode(errors="replace").strip() or "workdir is not inside a git work tree"
+        return None, [], f"misconfigured: {detail}"
+    rc, st_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+    if rc != 0 or st_out.strip():
+        return None, [], "misconfigured: working tree is not clean"
+    rc, mb_out, _ = _git_bytes(workdir, ["merge-base", base, "HEAD"])
+    merge_base = mb_out.strip().decode(errors="replace") if rc == 0 else ""
+    if not merge_base:
+        return None, [], f"misconfigured: merge-base failed for {base}"
+    rc, d_out, _ = _git_bytes(workdir, ["diff", "--name-status", "-z", "--find-renames", merge_base, "HEAD"])
+    if rc != 0:
+        return None, [], "misconfigured: git diff failed"
+    entries: list[tuple[str, list[str]]] = []
+    toks, i = d_out.split(b"\0"), 0
+    while i < len(toks) and toks[i]:
+        kind = toks[i].decode(errors="replace")[:1]
+        n_paths = 2 if kind in ("R", "C") else 1
+        if i + n_paths >= len(toks):
+            return None, [], "misconfigured: malformed git diff status"
+        entries.append((kind, [toks[i + k].decode(errors="replace") for k in range(1, n_paths + 1)]))
+        i += 1 + n_paths
+    return merge_base, entries, None
+
+
+def _ignored_snapshot(workdir: Path, snap_root: Path) -> tuple[set[str] | None, str | None]:
+    rc, out, err = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+    if rc != 0:
+        detail = err.decode(errors="replace").strip() or "failed to enumerate ignored files"
+        return None, f"misconfigured: {detail[-200:]}"
+    saved: set[str] = set()
+    for raw in out.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode(errors="replace")
+        if rel.startswith(_HEAVY_IGNORED):
+            continue
+        fp = workdir / rel
+        dst = snap_root / rel
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if fp.is_symlink():
+                os.symlink(os.readlink(fp), dst)
+            elif fp.is_file():
+                shutil.copy2(fp, dst)
+            else:
+                return None, f"misconfigured: unsupported ignored entry {rel}"
+            saved.add(rel)
+        except OSError as exc:
+            return None, f"misconfigured: could not snapshot ignored file {rel}: {exc}"
+    return saved, None
+
+
+def _restore_tree(workdir: Path, saved_ignored: set[str], snap_root: Path,
+                  patch_bytes: bytes | None = None) -> str | None:
+    ap_rc = _git_bytes(workdir, ["apply", "--binary"], stdin=patch_bytes)[0] if patch_bytes else 1
+    st_rc, st_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+    if ap_rc != 0 or st_rc != 0 or st_out.strip():
+        r_rc, _, r_err = _git_bytes(workdir, ["reset", "--hard", "HEAD"])
+        c_rc, _, c_err = _git_bytes(workdir, ["clean", "-fd"])
+        v_rc, v_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+        if r_rc != 0 or c_rc != 0 or v_rc != 0 or v_out.strip():
+            msg = (r_err or c_err).decode(errors="replace").strip() or "dirty status remained"
+            return f"working tree restoration failed: {msg[-200:]}"
+    rc, cur_out, cur_err = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+    if rc != 0:
+        detail = cur_err.decode(errors="replace").strip() or "failed to enumerate ignored files"
+        return f"working tree restoration failed: {detail[-200:]}"
+    cur = {r.decode(errors="replace") for r in cur_out.split(b"\0")
+           if r and not r.decode(errors="replace").startswith(_HEAVY_IGNORED)}
+    for added_rel in sorted(cur - saved_ignored, reverse=True):
+        fp = workdir / added_rel
+        try:
+            fp.unlink(missing_ok=True)
+            par = fp.parent
+            while par != workdir and par.exists() and not any(par.iterdir()):
+                par.rmdir()
+                par = par.parent
+        except OSError:
+            return f"working tree restoration failed: could not remove {added_rel}"
+    for rel in sorted(saved_ignored):
+        src = snap_root / rel
+        fp = workdir / rel
+        try:
+            if fp.is_symlink() or fp.is_file():
+                fp.unlink()
+            elif fp.is_dir():
+                shutil.rmtree(fp)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_symlink():
+                os.symlink(os.readlink(src), fp)
+            else:
+                shutil.copy2(src, fp)
+        except OSError:
+            return f"working tree restoration failed: could not restore {rel}"
+    return None
+
+
+_VALUE_FLAGS = {
+    "-c", "-k", "-m", "-o", "-p", "-n", "-r", "-W", "-X", "-C", "-t", "--maxfail", "--tb",
+    "--capture", "--basetemp", "--rootdir", "--confcutdir", "--import-mode", "--ignore",
+    "--ignore-glob", "--deselect", "--cov", "--cov-config", "--cov-report", "--junitxml",
+    "--log-level", "--durations", "--color", "--shard", "--pool", "--project", "--environment",
+    "--reporter", "--outputFile", "--testNamePattern", "--config", "--dir", "--root", "--bail",
+    "--require", "--import", "--loader", "--conditions", "--env-file", "--test-reporter",
+    "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency",
+}
+_BOOL_FLAGS = {
+    "-q", "-v", "-x", "-s", "-l", "-u", "-B", "-E", "-I", "-O", "-S", "--quiet", "--verbose",
+    "--exitfirst", "--lf", "--ff", "--nf", "--strict-markers", "--strict-config", "--no-header",
+    "--no-summary", "--pdb", "--run", "--watch", "--passWithNoTests", "--globals", "--silent",
+    "--isolated", "--no-warnings", "--experimental-vm-modules", "--test", "--test-only",
+}
+
+
+def _consume_flag(cmd: list[str], i: int, kept: list[str]) -> tuple[int, str | None]:
+    tok, n = cmd[i], len(cmd)
+    if tok in _VALUE_FLAGS:
+        if i + 1 >= n: return -1, f"misconfigured: option {tok} missing argument"
+        kept.extend([tok, cmd[i + 1]]); return i + 2, None
+    if tok.startswith("--"):
+        if "=" in tok or tok in _BOOL_FLAGS:
+            kept.append(tok); return i + 1, None
+        return -1, f"misconfigured: ambiguous option {tok} in test_cmd; pass {tok}=<value>"
+    if len(tok) > 1 and all(f"-{ch}" in _BOOL_FLAGS for ch in tok[1:]):
+        kept.append(tok); return i + 1, None
+    return -1, f"misconfigured: ambiguous short option {tok} in test_cmd"
+
+
+def _is_test_selector(tok: str) -> bool:
+    from .pr_size import DiffStat
+    target = tok.split("::", 1)[0].rstrip("/")
+    return DiffStat(target, 0, 0).is_test or Path(target).name in {
+        "test", "tests", "spec", "specs", "__tests__", "src"}
+
+
+def _scoped_test_cmd(base_cmd: list[str], runnable_tests: list[str]) -> tuple[list[str] | None, str | None]:
+    """Preserve runner entry-point + options, strip existing test selectors, and append `runnable_tests`."""
+    kept = [base_cmd[0]]
+    exe = Path(base_cmd[0]).name.lower()
+    i, n = 1, len(base_cmd)
+    if exe in {"npx", "npm", "pnpm", "yarn", "bun", "uv", "poetry"}:
+        if i < n and base_cmd[i] in {"run", "exec", "dlx"}:
+            kept.append(base_cmd[i]); i += 1
+        if i < n and base_cmd[i] == "vitest":
+            kept.append(base_cmd[i]); i += 1
+            if i < n and base_cmd[i] == "run": kept.append(base_cmd[i]); i += 1
+        elif i < n and (base_cmd[i] in {"jest", "pytest", "py.test"} or (
+                base_cmd[i] == "test" and (i == 1 or (i == 2 and exe in {"npm", "pnpm", "yarn", "bun"} and base_cmd[1] == "run")))):
+            kept.append(base_cmd[i]); i += 1
+        elif i < n and Path(base_cmd[i]).name.lower().startswith(("python", "pypy", "node", "deno")):
+            exe = Path(base_cmd[i]).name.lower(); kept.append(base_cmd[i]); i += 1
+    if exe.startswith(("python", "pypy", "node", "deno")):
+        saw_runner = False
+        if exe.startswith("deno") and i < n and base_cmd[i] == "test":
+            kept.append(base_cmd[i]); i += 1; saw_runner = True
+        while i < n and base_cmd[i].startswith("-"):
+            tok = base_cmd[i]
+            if tok in ("-m", "-c"):
+                if i + 1 >= n: return None, f"misconfigured: option {tok} missing argument"
+                kept.extend(base_cmd[i:i + 2]); i += 2; saw_runner = True; break
+            if tok == "--test" or tok.startswith("--test-"):
+                saw_runner = True
+            i, err = _consume_flag(base_cmd, i, kept)
+            if err: return None, err
+        if not saw_runner:
+            if i >= n or base_cmd[i].startswith("-"):
+                return None, f"misconfigured: bare interpreter {exe} requires -m, --test, or a runner script"
+            kept.append(base_cmd[i]); i += 1
+    while i < n:
+        if base_cmd[i].startswith("-"):
+            i, err = _consume_flag(base_cmd, i, kept)
+            if err: return None, err
+        elif _is_test_selector(base_cmd[i]):
+            i += 1
+        else:
+            return None, f"misconfigured: unsupported non-test positional argument {base_cmd[i]!r} in test_cmd"
+    return [*kept, *runnable_tests], None
+
+
+def check_untouched_tests(workdir: Path, base: str,
+                          *, allow_existing_test_edits: bool = False) -> tuple[bool, str]:
+    _, entries, error = _diff_entries(Path(workdir), base)
+    if error:
+        return False, error
+    from .pr_size import DiffStat
+    if not allow_existing_test_edits:
+        for kind, paths in entries:
+            if kind == "R" and DiffStat(paths[0], 0, 0).is_test:
+                return False, f"pre-existing test edit blocked: {paths[0]} -> {paths[1]}"
+            if kind in ("M", "D", "T") and DiffStat(paths[0], 0, 0).is_test:
+                return False, f"pre-existing test edit blocked: {paths[0]}"
+    return True, "untouched test files gate passed"
+
+
+def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
+                    timeout_s: int = 300) -> MutationResult:
+    workdir = Path(workdir)
+    merge_base, entries, error = _diff_entries(workdir, base)
+    if error or not merge_base:
+        return MutationResult("misconfigured", False, False, error or "invalid base")
+    from .pr_size import DiffStat
+    runnable_tests: list[str] = []
+    non_test_paths: list[str] = []
+    for kind, paths in entries:
+        for path in paths:
+            if not DiffStat(path, 0, 0).is_test and path not in non_test_paths:
+                non_test_paths.append(path)
+        if (kind in ("A", "M", "C", "R", "T") and DiffStat(paths[-1], 0, 0).is_test
+                and _RUNNABLE_TEST.search(paths[-1]) and (workdir / paths[-1]).exists()):
+            if paths[-1] not in runnable_tests:
+                runnable_tests.append(paths[-1])
+    code_paths = [p for p in non_test_paths if not _DOC_OR_CFG.search(p)]
+    if not code_paths or not runnable_tests:
+        return MutationResult("verified", False, True, "no paired code and runnable test changes; proof skipped")
+    p_rc, patch_bytes, _ = _git_bytes(workdir, ["diff", "--binary", merge_base, "HEAD", "--", *non_test_paths])
+    if p_rc != 0 or not patch_bytes:
+        return MutationResult("misconfigured", False, False, "failed to build non-test diff")
+    base_cmd = list(test_cmd) if test_cmd is not None else ["npx", "vitest", "run"]
+    if not base_cmd:
+        return MutationResult("misconfigured", False, False, "empty test command")
+    run_cmd, cmd_err = _scoped_test_cmd(base_cmd, runnable_tests)
+    if cmd_err or run_cmd is None:
+        return MutationResult("misconfigured", False, False, cmd_err or "invalid test command")
+    with tempfile.TemporaryDirectory() as cache_td:
+        snap_root = Path(cache_td) / "ignored_snap"
+        saved_ignored, snap_err = _ignored_snapshot(workdir, snap_root)
+        if snap_err or saved_ignored is None:
+            return MutationResult("misconfigured", False, False, snap_err or "ignored snapshot failed")
+        p_cache = shlex.quote(str(Path(cache_td) / "pytest"))
+        iso_env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": str(Path(cache_td) / "pyc"),
+            "PYTEST_ADDOPTS": f"{os.environ.get('PYTEST_ADDOPTS', '')} -o cache_dir={p_cache}".strip(),
+        }
+        reverted, restore_err = False, None
+        try:
+            ap_rc, _, _ = _git_bytes(workdir, ["apply", "-R", "--binary"], stdin=patch_bytes)
+            if ap_rc != 0:
+                return MutationResult("misconfigured", False, False, "reverse patch failed")
+            reverted = True
+            for rel in non_test_paths:
+                fp = workdir / rel
+                if not fp.is_symlink() and fp.is_file():
+                    try:
+                        st = fp.stat()
+                        os.utime(fp, ns=(st.st_atime_ns, st.st_mtime_ns - 2_000_000_000))
+                    except OSError:
+                        # Best-effort mtime step-back; PYTHONPYCACHEPREFIX already isolates bytecode
+                        pass
+            m_code, m_out = _run(run_cmd, workdir, timeout_s, env=iso_env)
+        finally:
+            if reverted:
+                restore_err = _restore_tree(workdir, saved_ignored, snap_root, patch_bytes)
+        if restore_err:
+            return MutationResult("inconclusive", False, False, restore_err)
+        if m_code == 124:
+            return MutationResult("inconclusive", False, False, f"timeout after {timeout_s}s")
+        if m_code == 127:
+            return MutationResult("misconfigured", False, False, m_out[-200:])
+        f_restore_err = None
+        try:
+            f_code, _ = _run(run_cmd, workdir, timeout_s, env=iso_env)
+        finally:
+            f_restore_err = _restore_tree(workdir, saved_ignored, snap_root)
+        if f_restore_err:
+            return MutationResult("inconclusive", m_code != 0, False, f_restore_err)
+    if f_code != 0:
+        return MutationResult("inconclusive", m_code != 0, False, f"tests fail on fixed HEAD (exit={f_code})")
+    if m_code == 0:
+        return MutationResult("test-passed-without-fix", False, True, "tests passed with non-test changes reverted")
+    return MutationResult("verified", True, True,
+                          "new/changed tests fail without non-test changes and pass with them",
+                          _failed_names(m_out))
