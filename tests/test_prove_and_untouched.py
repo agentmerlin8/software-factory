@@ -358,3 +358,7 @@ def test_copilot_round2_scoping_symlink_pgid_and_large_ignored_snapshot(tmp_path
         ["uv", "run", "pytest", "-q", "tests/test_new.py"], None)
     assert _scoped_test_cmd(["node", "--test", "tests/existing.test.js"], ["tests/new.test.js"]) == (
         ["node", "--test", "tests/new.test.js"], None)
+    assert _scoped_test_cmd(["node", "--test", "--test-reporter", "spec", "tests/existing.test.js"], ["tests/new.test.js"]) == (
+        ["node", "--test", "--test-reporter", "spec", "tests/new.test.js"], None)
+    assert _scoped_test_cmd(["python3", "tools/test_runner.py", "tests/old_test.py"], ["tests/test_new.py"]) == (
+        ["python3", "tools/test_runner.py", "tests/test_new.py"], None)

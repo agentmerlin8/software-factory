@@ -549,17 +549,34 @@ def _restore_tree(workdir: Path, saved_ignored: set[str], snap_root: Path,
 
 
 _VALUE_FLAGS = {
-    "-c", "-k", "-m", "-o", "-p", "-n", "-r", "-W", "-t", "--maxfail", "--tb", "--capture",
-    "--basetemp", "--rootdir", "--confcutdir", "--import-mode", "--ignore", "--ignore-glob",
-    "--deselect", "--cov", "--cov-config", "--cov-report", "--junitxml", "--log-level",
-    "--durations", "--color", "--shard", "--pool", "--project", "--environment", "--reporter",
-    "--outputFile", "--testNamePattern", "--config", "--dir", "--root", "--bail",
+    "-c", "-k", "-m", "-o", "-p", "-n", "-r", "-W", "-X", "-C", "-t", "--maxfail", "--tb",
+    "--capture", "--basetemp", "--rootdir", "--confcutdir", "--import-mode", "--ignore",
+    "--ignore-glob", "--deselect", "--cov", "--cov-config", "--cov-report", "--junitxml",
+    "--log-level", "--durations", "--color", "--shard", "--pool", "--project", "--environment",
+    "--reporter", "--outputFile", "--testNamePattern", "--config", "--dir", "--root", "--bail",
+    "--require", "--import", "--loader", "--conditions", "--env-file", "--test-reporter",
+    "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency",
 }
 _BOOL_FLAGS = {
-    "-q", "-v", "-x", "-s", "-l", "--quiet", "--verbose", "--exitfirst", "--lf", "--ff",
-    "--nf", "--strict-markers", "--strict-config", "--no-header", "--no-summary", "--pdb",
-    "--run", "--watch", "--passWithNoTests", "--globals", "--silent", "--isolated", "--test",
+    "-q", "-v", "-x", "-s", "-l", "-u", "-B", "-E", "-I", "-O", "-S", "--quiet", "--verbose",
+    "--exitfirst", "--lf", "--ff", "--nf", "--strict-markers", "--strict-config", "--no-header",
+    "--no-summary", "--pdb", "--run", "--watch", "--passWithNoTests", "--globals", "--silent",
+    "--isolated", "--no-warnings", "--experimental-vm-modules", "--test", "--test-only",
 }
+
+
+def _consume_flag(cmd: list[str], i: int, kept: list[str]) -> tuple[int, str | None]:
+    tok, n = cmd[i], len(cmd)
+    if tok in _VALUE_FLAGS:
+        if i + 1 >= n: return -1, f"misconfigured: option {tok} missing argument"
+        kept.extend([tok, cmd[i + 1]]); return i + 2, None
+    if tok.startswith("--"):
+        if "=" in tok or tok in _BOOL_FLAGS:
+            kept.append(tok); return i + 1, None
+        return -1, f"misconfigured: ambiguous option {tok} in test_cmd; pass {tok}=<value>"
+    if len(tok) > 1 and all(f"-{ch}" in _BOOL_FLAGS for ch in tok[1:]):
+        kept.append(tok); return i + 1, None
+    return -1, f"misconfigured: ambiguous short option {tok} in test_cmd"
 
 
 def _is_test_selector(tok: str) -> bool:
@@ -579,8 +596,7 @@ def _scoped_test_cmd(base_cmd: list[str], runnable_tests: list[str]) -> tuple[li
             kept.append(base_cmd[i]); i += 1
         if i < n and base_cmd[i] == "vitest":
             kept.append(base_cmd[i]); i += 1
-            if i < n and base_cmd[i] == "run":
-                kept.append(base_cmd[i]); i += 1
+            if i < n and base_cmd[i] == "run": kept.append(base_cmd[i]); i += 1
         elif i < n and (base_cmd[i] in {"jest", "pytest", "py.test"} or (
                 base_cmd[i] == "test" and (i == 1 or (i == 2 and exe in {"npm", "pnpm", "yarn", "bun"} and base_cmd[1] == "run")))):
             kept.append(base_cmd[i]); i += 1
@@ -591,32 +607,26 @@ def _scoped_test_cmd(base_cmd: list[str], runnable_tests: list[str]) -> tuple[li
         if exe.startswith("deno") and i < n and base_cmd[i] == "test":
             kept.append(base_cmd[i]); i += 1; saw_runner = True
         while i < n and base_cmd[i].startswith("-"):
-            if base_cmd[i] in ("-m", "-c") and i + 1 < n:
+            tok = base_cmd[i]
+            if tok in ("-m", "-c"):
+                if i + 1 >= n: return None, f"misconfigured: option {tok} missing argument"
                 kept.extend(base_cmd[i:i + 2]); i += 2; saw_runner = True; break
-            if base_cmd[i] in ("-W", "-X") and i + 1 < n:
-                kept.extend(base_cmd[i:i + 2]); i += 2; continue
-            if base_cmd[i] == "--test" or base_cmd[i].startswith("--test-"):
+            if tok == "--test" or tok.startswith("--test-"):
                 saw_runner = True
-            kept.append(base_cmd[i]); i += 1
-        if not saw_runner and i < n and not base_cmd[i].startswith("-") and not _is_test_selector(base_cmd[i]):
+            i, err = _consume_flag(base_cmd, i, kept)
+            if err: return None, err
+        if not saw_runner:
+            if i >= n or base_cmd[i].startswith("-"):
+                return None, f"misconfigured: bare interpreter {exe} requires -m, --test, or a runner script"
             kept.append(base_cmd[i]); i += 1
     while i < n:
-        tok = base_cmd[i]
-        if tok in _VALUE_FLAGS:
-            if i + 1 >= n:
-                return None, f"misconfigured: option {tok} missing argument"
-            kept.extend([tok, base_cmd[i + 1]]); i += 2; continue
-        if tok.startswith("--"):
-            if "=" in tok or tok in _BOOL_FLAGS:
-                kept.append(tok); i += 1; continue
-            return None, f"misconfigured: ambiguous option {tok} in test_cmd; pass {tok}=<value>"
-        if tok.startswith("-"):
-            if len(tok) == 2 or all(f"-{ch}" in _BOOL_FLAGS for ch in tok[1:]):
-                kept.append(tok); i += 1; continue
-            return None, f"misconfigured: ambiguous short option {tok} in test_cmd"
-        if _is_test_selector(tok):
-            i += 1; continue
-        return None, f"misconfigured: unsupported non-test positional argument {tok!r} in test_cmd"
+        if base_cmd[i].startswith("-"):
+            i, err = _consume_flag(base_cmd, i, kept)
+            if err: return None, err
+        elif _is_test_selector(base_cmd[i]):
+            i += 1
+        else:
+            return None, f"misconfigured: unsupported non-test positional argument {base_cmd[i]!r} in test_cmd"
     return [*kept, *runnable_tests], None
 
 
