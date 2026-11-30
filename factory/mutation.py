@@ -69,6 +69,7 @@ def _run(cmd: list[str], workdir: Path, timeout_s: int = 600,
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
+                # Process already exited before killpg
                 proc.kill()
             proc.communicate()
         return 124, "timeout"
@@ -79,6 +80,7 @@ def _run(cmd: list[str], workdir: Path, timeout_s: int = 600,
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
+                # Process group already exited and was reaped
                 pass
 
 
@@ -532,43 +534,75 @@ def _restore_tree(workdir: Path, saved_ignored: set[str], snap_root: Path,
         src = snap_root / rel
         fp = workdir / rel
         try:
+            if fp.is_symlink() or fp.is_file():
+                fp.unlink()
+            elif fp.is_dir():
+                shutil.rmtree(fp)
             fp.parent.mkdir(parents=True, exist_ok=True)
             if src.is_symlink():
-                if fp.exists() or fp.is_symlink():
-                    fp.unlink()
                 os.symlink(os.readlink(src), fp)
             else:
-                if fp.is_symlink():
-                    fp.unlink()
                 shutil.copy2(src, fp)
         except OSError:
             return f"working tree restoration failed: could not restore {rel}"
     return None
 
 
-def _scoped_test_cmd(base_cmd: list[str], workdir: Path, runnable_tests: list[str]) -> list[str]:
-    """Strip pre-existing positional file/dir test selectors from `base_cmd` so
-    only `runnable_tests` execute during proof."""
+_VALUE_FLAGS = {
+    "-c", "-k", "-m", "-o", "-p", "-n", "-r", "-W", "-t", "--maxfail", "--tb", "--capture",
+    "--basetemp", "--rootdir", "--confcutdir", "--import-mode", "--ignore", "--ignore-glob",
+    "--deselect", "--cov", "--cov-config", "--cov-report", "--junitxml", "--log-level",
+    "--durations", "--color", "--shard", "--pool", "--project", "--environment", "--reporter",
+    "--outputFile", "--testNamePattern", "--config", "--dir", "--root", "--bail",
+}
+_BOOL_FLAGS = {
+    "-q", "-v", "-x", "-s", "-l", "--quiet", "--verbose", "--exitfirst", "--lf", "--ff",
+    "--nf", "--strict-markers", "--strict-config", "--no-header", "--no-summary", "--pdb",
+    "--run", "--watch", "--passWithNoTests", "--globals", "--silent", "--isolated",
+}
+
+
+def _scoped_test_cmd(base_cmd: list[str], runnable_tests: list[str]) -> tuple[list[str] | None, str | None]:
+    """Preserve runner entry-point + options, strip existing test selectors, and append `runnable_tests`."""
     from .pr_size import DiffStat
-    kept: list[str] = []
-    i = 0
-    val_flags = {"-m", "-c", "-k", "-o", "-p", "--rootdir", "--confcutdir", "--config", "-t"}
-    runner_words = {"npx", "pnpm", "yarn", "bun", "vitest", "jest", "pytest", "py.test", "run", "exec", "dlx"}
-    while i < len(base_cmd):
+    kept = [base_cmd[0]]
+    exe = Path(base_cmd[0]).name.lower()
+    i, n = 1, len(base_cmd)
+    if exe in {"npx", "pnpm", "yarn", "bun", "uv", "poetry"}:
+        while i < n and base_cmd[i] in {"run", "exec", "dlx", "test", "vitest", "jest", "pytest", "py.test"}:
+            kept.append(base_cmd[i]); i += 1
+        if i < n and Path(base_cmd[i]).name.lower().startswith(("python", "pypy", "node", "deno")):
+            exe = Path(base_cmd[i]).name.lower(); kept.append(base_cmd[i]); i += 1
+    if exe.startswith(("python", "pypy", "node", "deno")):
+        saw_mc = False
+        while i < n and base_cmd[i].startswith("-"):
+            if base_cmd[i] in ("-m", "-c") and i + 1 < n:
+                kept.extend(base_cmd[i:i + 2]); i += 2; saw_mc = True; break
+            if base_cmd[i] in ("-W", "-X") and i + 1 < n:
+                kept.extend(base_cmd[i:i + 2]); i += 2; continue
+            kept.append(base_cmd[i]); i += 1
+        if not saw_mc and i < n and not base_cmd[i].startswith("-"):
+            kept.append(base_cmd[i]); i += 1
+    while i < n:
         tok = base_cmd[i]
-        if i == 0:
-            kept.append(tok); i += 1; continue
-        if tok in val_flags and i + 1 < len(base_cmd):
+        if tok in _VALUE_FLAGS:
+            if i + 1 >= n:
+                return None, f"misconfigured: option {tok} missing argument"
             kept.extend([tok, base_cmd[i + 1]]); i += 2; continue
+        if tok.startswith("--"):
+            if "=" in tok or tok in _BOOL_FLAGS:
+                kept.append(tok); i += 1; continue
+            return None, f"misconfigured: ambiguous option {tok} in test_cmd; pass {tok}=<value>"
         if tok.startswith("-"):
-            kept.append(tok); i += 1; continue
-        target = tok.split("::", 1)[0]
-        if tok in runner_words and not DiffStat(target, 0, 0).is_test and target not in {"test", "tests"}:
-            kept.append(tok); i += 1; continue
-        if (workdir / target).exists() or DiffStat(target, 0, 0).is_test or target in {"test", "tests"}:
+            if len(tok) == 2 or all(f"-{ch}" in _BOOL_FLAGS for ch in tok[1:]):
+                kept.append(tok); i += 1; continue
+            return None, f"misconfigured: ambiguous short option {tok} in test_cmd"
+        target = tok.split("::", 1)[0].rstrip("/")
+        leaf = Path(target).name
+        if DiffStat(target, 0, 0).is_test or leaf in {"test", "tests", "spec", "specs", "__tests__", "src"}:
             i += 1; continue
-        kept.append(tok); i += 1
-    return [*kept, *runnable_tests]
+        return None, f"misconfigured: unsupported non-test positional argument {tok!r} in test_cmd"
+    return [*kept, *runnable_tests], None
 
 
 def check_untouched_tests(workdir: Path, base: str,
@@ -612,7 +646,9 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
     base_cmd = list(test_cmd) if test_cmd is not None else ["npx", "vitest", "run"]
     if not base_cmd:
         return MutationResult("misconfigured", False, False, "empty test command")
-    run_cmd = _scoped_test_cmd(base_cmd, workdir, runnable_tests)
+    run_cmd, cmd_err = _scoped_test_cmd(base_cmd, runnable_tests)
+    if cmd_err or run_cmd is None:
+        return MutationResult("misconfigured", False, False, cmd_err or "invalid test command")
     with tempfile.TemporaryDirectory() as cache_td:
         snap_root = Path(cache_td) / "ignored_snap"
         saved_ignored, snap_err = _ignored_snapshot(workdir, snap_root)
@@ -638,6 +674,7 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
                         st = fp.stat()
                         os.utime(fp, ns=(st.st_atime_ns, st.st_mtime_ns - 2_000_000_000))
                     except OSError:
+                        # Best-effort mtime step-back; PYTHONPYCACHEPREFIX already isolates bytecode
                         pass
             m_code, m_out = _run(run_cmd, workdir, timeout_s, env=iso_env)
         finally:

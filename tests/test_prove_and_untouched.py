@@ -323,3 +323,29 @@ def test_copilot_round2_scoping_symlink_pgid_and_large_ignored_snapshot(tmp_path
     import time as _time
     _time.sleep(2.3)
     assert (repo / "impl.py").read_text() == "VAL = 2\n"
+
+    # 3. `--ignore <path>` preserved with operand + runner script `python tools/run_tests.py` preserved + directory-replaced ignored file restored
+    (repo / "tools").mkdir()
+    (repo / "tools" / "run_tests.py").write_text(
+        "import pathlib, sys, pytest\n"
+        "sys.path.insert(0, '.')\n"
+        "p = pathlib.Path('big.bin')\n"
+        "p.unlink(missing_ok=True)\n"
+        "p.mkdir()\n"
+        "(p / 'nested').write_text('bad')\n"
+        "raise SystemExit(pytest.main(sys.argv[1:]))\n"
+    )
+    _commit(repo, "runner tool")
+    # Update impl + genuine test in new commit to prove runner script + --ignore + dir-replaced ignored restoration
+    (repo / "impl.py").write_text("VAL = 3\n")
+    (repo / "tests" / "test_taut.py").write_text(
+        "import impl\ndef test_real():\n    assert impl.VAL == 3\n"
+    )
+    _commit(repo, "genuine test")
+    r_tool = prove_new_tests(
+        repo, "HEAD~1",
+        [sys.executable, "tools/run_tests.py", "--ignore", "tests/test_existing.py", "-q"],
+    )
+    assert r_tool.verdict == "verified", r_tool.detail
+    assert (repo / "big.bin").is_file()
+    assert (repo / "big.bin").read_bytes() == big_bytes
