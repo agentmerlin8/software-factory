@@ -558,30 +558,47 @@ _VALUE_FLAGS = {
 _BOOL_FLAGS = {
     "-q", "-v", "-x", "-s", "-l", "--quiet", "--verbose", "--exitfirst", "--lf", "--ff",
     "--nf", "--strict-markers", "--strict-config", "--no-header", "--no-summary", "--pdb",
-    "--run", "--watch", "--passWithNoTests", "--globals", "--silent", "--isolated",
+    "--run", "--watch", "--passWithNoTests", "--globals", "--silent", "--isolated", "--test",
 }
+
+
+def _is_test_selector(tok: str) -> bool:
+    from .pr_size import DiffStat
+    target = tok.split("::", 1)[0].rstrip("/")
+    return DiffStat(target, 0, 0).is_test or Path(target).name in {
+        "test", "tests", "spec", "specs", "__tests__", "src"}
 
 
 def _scoped_test_cmd(base_cmd: list[str], runnable_tests: list[str]) -> tuple[list[str] | None, str | None]:
     """Preserve runner entry-point + options, strip existing test selectors, and append `runnable_tests`."""
-    from .pr_size import DiffStat
     kept = [base_cmd[0]]
     exe = Path(base_cmd[0]).name.lower()
     i, n = 1, len(base_cmd)
-    if exe in {"npx", "pnpm", "yarn", "bun", "uv", "poetry"}:
-        while i < n and base_cmd[i] in {"run", "exec", "dlx", "test", "vitest", "jest", "pytest", "py.test"}:
+    if exe in {"npx", "npm", "pnpm", "yarn", "bun", "uv", "poetry"}:
+        if i < n and base_cmd[i] in {"run", "exec", "dlx"}:
             kept.append(base_cmd[i]); i += 1
-        if i < n and Path(base_cmd[i]).name.lower().startswith(("python", "pypy", "node", "deno")):
+        if i < n and base_cmd[i] == "vitest":
+            kept.append(base_cmd[i]); i += 1
+            if i < n and base_cmd[i] == "run":
+                kept.append(base_cmd[i]); i += 1
+        elif i < n and (base_cmd[i] in {"jest", "pytest", "py.test"} or (
+                base_cmd[i] == "test" and (i == 1 or (i == 2 and exe in {"npm", "pnpm", "yarn", "bun"} and base_cmd[1] == "run")))):
+            kept.append(base_cmd[i]); i += 1
+        elif i < n and Path(base_cmd[i]).name.lower().startswith(("python", "pypy", "node", "deno")):
             exe = Path(base_cmd[i]).name.lower(); kept.append(base_cmd[i]); i += 1
     if exe.startswith(("python", "pypy", "node", "deno")):
-        saw_mc = False
+        saw_runner = False
+        if exe.startswith("deno") and i < n and base_cmd[i] == "test":
+            kept.append(base_cmd[i]); i += 1; saw_runner = True
         while i < n and base_cmd[i].startswith("-"):
             if base_cmd[i] in ("-m", "-c") and i + 1 < n:
-                kept.extend(base_cmd[i:i + 2]); i += 2; saw_mc = True; break
+                kept.extend(base_cmd[i:i + 2]); i += 2; saw_runner = True; break
             if base_cmd[i] in ("-W", "-X") and i + 1 < n:
                 kept.extend(base_cmd[i:i + 2]); i += 2; continue
+            if base_cmd[i] == "--test" or base_cmd[i].startswith("--test-"):
+                saw_runner = True
             kept.append(base_cmd[i]); i += 1
-        if not saw_mc and i < n and not base_cmd[i].startswith("-"):
+        if not saw_runner and i < n and not base_cmd[i].startswith("-") and not _is_test_selector(base_cmd[i]):
             kept.append(base_cmd[i]); i += 1
     while i < n:
         tok = base_cmd[i]
@@ -597,9 +614,7 @@ def _scoped_test_cmd(base_cmd: list[str], runnable_tests: list[str]) -> tuple[li
             if len(tok) == 2 or all(f"-{ch}" in _BOOL_FLAGS for ch in tok[1:]):
                 kept.append(tok); i += 1; continue
             return None, f"misconfigured: ambiguous short option {tok} in test_cmd"
-        target = tok.split("::", 1)[0].rstrip("/")
-        leaf = Path(target).name
-        if DiffStat(target, 0, 0).is_test or leaf in {"test", "tests", "spec", "specs", "__tests__", "src"}:
+        if _is_test_selector(tok):
             i += 1; continue
         return None, f"misconfigured: unsupported non-test positional argument {tok!r} in test_cmd"
     return [*kept, *runnable_tests], None

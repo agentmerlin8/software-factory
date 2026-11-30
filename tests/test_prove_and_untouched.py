@@ -349,3 +349,12 @@ def test_copilot_round2_scoping_symlink_pgid_and_large_ignored_snapshot(tmp_path
     assert r_tool.verdict == "verified", r_tool.detail
     assert (repo / "big.bin").is_file()
     assert (repo / "big.bin").read_bytes() == big_bytes
+
+    # 4. Subcommand `test` selector stripping + `node --test` selector stripping (4734084860, 4734084878)
+    from factory.mutation import _scoped_test_cmd
+    assert _scoped_test_cmd(["npx", "vitest", "run", "test"], ["src/new.test.ts"]) == (
+        ["npx", "vitest", "run", "src/new.test.ts"], None)
+    assert _scoped_test_cmd(["uv", "run", "pytest", "test", "-q"], ["tests/test_new.py"]) == (
+        ["uv", "run", "pytest", "-q", "tests/test_new.py"], None)
+    assert _scoped_test_cmd(["node", "--test", "tests/existing.test.js"], ["tests/new.test.js"]) == (
+        ["node", "--test", "tests/new.test.js"], None)
