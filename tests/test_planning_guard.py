@@ -139,18 +139,34 @@ def test_cli_dispatch_fails_closed_when_planner_or_reviewer_mutates_workdir(tmp_
         assert rc == 2
         assert (dispatch_dir / f"X-1-{role}-01.readonly-baseline.json").is_file()
 
-    # Also verify UnicodeDecodeError after checkout mutation still records readonly_violation
+    # Also verify UnicodeDecodeError & non-object usage metadata after checkout mutation still record readonly_violation
     def mutate_then_decode_err(*a, **k):
         (repo / "decode_mut.txt").write_text("dirty")
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")
 
+    def mutate_with_list_usage(*a, **k):
+        (repo / "list_usage_mut.txt").write_text("dirty")
+        return hermes.DispatchResult(0, "ok", "", 1.0, [])  # type: ignore[arg-type]
+
+    def symlink_artifacts_to_product_file(pkg_path, **k):
+        os.symlink(repo / "tracked.txt", str(pkg_path).replace(".md", ".output.txt"))
+        os.symlink(repo / "tracked.txt", str(pkg_path).replace(".md", ".diff.patch"))
+        return fake_res
+
     with mock.patch.object(hermes, "run", side_effect=mutate_then_decode_err):
         assert main([*args, "--role", "planner"]) == 2
     (repo / "decode_mut.txt").unlink()
+    with mock.patch.object(hermes, "run", side_effect=mutate_with_list_usage):
+        assert main([*args, "--role", "planner"]) == 2
+    (repo / "list_usage_mut.txt").unlink()
+    with mock.patch.object(hermes, "run", side_effect=symlink_artifacts_to_product_file):
+        assert main([*args, "--role", "reviewer"]) == 0
+    assert (repo / "tracked.txt").read_text() == "base\n"
 
     rows = [r for r in Ledger(led).read() if r["event"] == "dispatch_completed"]
-    assert len(rows) == len(READONLY_ROLES) + 1
-    assert all(r["outcome"] == "fail" and r["detail"].get("readonly_violation") for r in rows)
+    assert len(rows) == len(READONLY_ROLES) + 3
+    assert all(r["outcome"] == "fail" and r["detail"].get("readonly_violation") for r in rows[:-1])
+    assert rows[-1]["detail"].get("output_error") and rows[-1]["detail"].get("diff_patch_error")
 
     # Non-git workdir or --dispatch-dir inside workdir fails closed BEFORE sealing/spawning
     non_git = tmp_path / "not_a_repo"
@@ -193,6 +209,8 @@ def test_check_decomposition_rejects_missing_table_or_invalid_disposition():
         extract_escalations(pipeless_row)
     fenced_spoof = f"```md\n{VALID}\n```\n"
     assert not check_decomposition(fenced_spoof).passed
+    crlf_fenced_spoof = f"```md\r\n{VALID.replace(chr(10), chr(13) + chr(10))}\r\n```\r\n"
+    assert not check_decomposition(crlf_fenced_spoof).passed
     dup_heading = VALID + "\n## Resolved vs. Escalated Decisions\n| Question | Disposition | Decision / Evidence | Impact If Wrong |\n|---|---|---|---|\n| Q2 | ESCALATED | E | I |\n"
     assert not check_decomposition(dup_heading).passed
     assert not check_decomposition(VALID.replace("- All parsers fail closed.", "### Empty Only")).passed
@@ -234,6 +252,20 @@ def test_corrupt_baseline_symlink_chmod_staged_and_gitignore(tmp_path, capsys):
     assert not verify_unchanged(repo, b).passed
     (repo / "tracked.txt").chmod(0o755)
     assert verify_unchanged(repo, b).passed
+    # Non-executable permission changes (0644 -> 0600) must also be caught
+    (repo / "tracked.txt").chmod(0o644)
+    b644 = capture_baseline(repo)
+    (repo / "tracked.txt").chmod(0o600)
+    assert not verify_unchanged(repo, b644).passed
+    (repo / "tracked.txt").chmod(0o644)
+    # External/global core.excludesFile cannot hide newly created untracked files
+    glob_excl = tmp_path / "global_ignore"
+    glob_excl.write_text("globally_ignored.txt\n")
+    subprocess.run(["git", "config", "core.excludesFile", str(glob_excl)], cwd=repo, check=True)
+    b_glob = capture_baseline(repo)
+    (repo / "globally_ignored.txt").write_text("hidden\n")
+    assert not verify_unchanged(repo, b_glob).passed
+    (repo / "globally_ignored.txt").unlink()
 
     subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
     staged = capture_baseline(repo)

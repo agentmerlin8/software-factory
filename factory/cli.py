@@ -112,6 +112,14 @@ def cmd_metrics(args) -> int:
     return 0
 
 
+def _write_nofollow(path: Path, data: bytes) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OSError(f"refusing symlinked artifact path: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags, 0o644), "wb") as fh:
+        fh.write(data)
+
+
 def _check_readonly(baseline: dict | None, baseline_path: Path | None, workdir: Path, detail: dict) -> list[str]:
     if baseline is None or baseline_path is None:
         return []
@@ -239,7 +247,7 @@ def _capture_diff_patch(workdir: Path, sha: str, patch_path: Path) -> bytes:
             if wt.returncode != 0:
                 raise RuntimeError("git diff cached failed")
             patch_bytes = wt.stdout
-    patch_path.write_bytes(patch_bytes)
+    _write_nofollow(patch_path, patch_bytes)
     return patch_bytes
 
 
@@ -319,7 +327,10 @@ def cmd_dispatch(args) -> int:
         res = hermes.run(path, model=route.model, workdir=Path(args.workdir),
                          usage_path=usage_path, toolsets=args.toolsets,
                          provider=route.provider, timeout_s=args.timeout)
-    except (OSError, UnicodeDecodeError, hermes.AdapterError) as exc:
+        if not isinstance(res.usage, dict):
+            raise hermes.AdapterError("usage metadata must be a JSON object")
+        _ = res.model, res.tokens, res.cost_usd
+    except (OSError, UnicodeDecodeError, TypeError, ValueError, AttributeError, hermes.AdapterError) as exc:
         err_d = {"error": str(exc), "provider": route.provider, "model": route.model}
         _check_readonly(baseline, baseline_path, Path(args.workdir), err_d)
         led.append("dispatch_completed", story=args.story, role=args.role,
@@ -332,7 +343,7 @@ def cmd_dispatch(args) -> int:
               "provider": route.provider, "model": res.model or route.model}
     violations = _check_readonly(baseline, baseline_path, Path(args.workdir), detail)
     try:
-        out_path.write_text(res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else ""), encoding="utf-8")
+        _write_nofollow(out_path, (res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else "")).encode("utf-8"))
     except OSError as exc:
         detail["output_error"] = str(exc)
     try:
@@ -340,6 +351,13 @@ def cmd_dispatch(args) -> int:
         detail["diff_patch"] = str(patch_path)
     except Exception as exc:
         detail["diff_patch_error"] = str(exc)
+    if baseline is not None:
+        for v in _check_readonly(baseline, baseline_path, Path(args.workdir), detail):
+            if v not in violations:
+                violations.append(v)
+        if violations:
+            detail["readonly_violation"] = violations
+            detail.pop("readonly_verified", None)
     led.append("dispatch_completed", story=args.story, role=args.role,
                model=res.model or route.model, tokens=res.tokens,
                cost_usd=res.cost_usd, wall_s=res.wall_s,

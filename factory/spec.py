@@ -103,11 +103,12 @@ def load_decomposition(path: Path) -> str:
 def _strip_fences(text: str) -> str:
     out, ch, n = [], "", 0
     for ln in text.splitlines(keepends=True):
-        if not ch and (m := re.match(r"^ {0,3}(`{3,}(?=[^`\r\n]*$)|~{3,})", ln)):
+        core = ln.rstrip("\r\n")
+        if not ch and (m := re.match(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})", core)):
             ch, n = m.group(1)[0], len(m.group(1))
             out.append("\n")
         elif ch:
-            if re.match(rf"^ {{0,3}}{re.escape(ch)}{{{n},}}\s*$", ln):
+            if re.match(rf"^ {{0,3}}{re.escape(ch)}{{{n},}}[ \t]*$", core):
                 ch, n = "", 0
             out.append("\n")
         else:
@@ -115,9 +116,7 @@ def _strip_fences(text: str) -> str:
     return "".join(out)
 
 def _is_table_line(s: str) -> bool:
-    if s.startswith("###"):
-        return False
-    return s.startswith("|") or "|" in re.sub(r"(`+).*?\1|\\.", "", s)
+    return not s.startswith("###") and (s.startswith("|") or "|" in re.sub(r"(`+).*?\1|\\.", "", s))
 
 def _split_md_row(line: str) -> list[str]:
     s = line.strip()
