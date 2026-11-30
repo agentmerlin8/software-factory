@@ -15,7 +15,7 @@ from factory.policy import PolicyError, WorkspacePolicy, load_policy
 
 
 def test_resolve_route_returns_configured_provider_and_model_per_role():
-    policy = load_policy(Path("workspace.json"))
+    policy = load_policy(Path(__file__).resolve().parents[1] / "workspace.json")
     expected = {
         "intake": ("copilot", "mai-code-2-flash"),
         "decomposer": ("copilot", "mai-code-2"),
@@ -182,3 +182,36 @@ def test_cli_fail_closed_before_spawn_and_spawn_error_terminal_event(tmp_path):
     rows = Ledger(led).read()
     assert [r["event"] for r in rows] == ["dispatch_sealed", "dispatch_started", "dispatch_completed"]
     assert rows[-1]["outcome"] == "fail" and "spawn boom" in rows[-1]["detail"]["error"]
+
+
+def test_diff_patch_subdir_workdir_and_untracked_symlinks_roundtrip(tmp_path):
+    import os
+    repo = _repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "mod.txt").write_text("v1\n")
+    subprocess.run(["git", "add", "src/mod.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add src"], cwd=repo, check=True)
+    base = _git(repo, "rev-parse", "HEAD").decode().strip()
+
+    # Mutate inside subdir `src`: tracked edit, untracked file, dangling symlink, directory symlink
+    (repo / "src" / "mod.txt").write_text("v2\n")
+    (repo / "src" / "new.txt").write_text("added\n")
+    os.symlink("/nonexistent/target", repo / "src" / "dangling_link")
+    os.symlink("..", repo / "src" / "dir_link")
+    idx_before = (repo / ".git" / "index").read_bytes()
+
+    patch_path = tmp_path / "subdir_and_links.patch"
+    patch_bytes = _capture_diff_patch(repo / "src", base, patch_path)
+    assert (repo / ".git" / "index").read_bytes() == idx_before
+    assert b"b/src/new.txt" in patch_bytes
+    assert b"b/src/dangling_link" in patch_bytes
+    assert b"b/src/dir_link" in patch_bytes
+
+    # Apply bundle from repository root on a clean clone @ base
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
+    subprocess.run(["git", "apply", "--binary"], cwd=clone, input=patch_bytes, check=True)
+    assert (clone / "src" / "mod.txt").read_text() == "v2\n"
+    assert (clone / "src" / "new.txt").read_text() == "added\n"
+    assert (clone / "src" / "dangling_link").is_symlink() and os.readlink(clone / "src" / "dangling_link") == "/nonexistent/target"
+    assert (clone / "src" / "dir_link").is_symlink() and os.readlink(clone / "src" / "dir_link") == ".."

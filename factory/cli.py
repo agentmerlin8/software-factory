@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__
@@ -146,35 +148,57 @@ def cmd_findings(args) -> int:
 
 
 def _capture_diff_patch(workdir: Path, sha: str, patch_path: Path) -> bytes:
-    """Capture committed (<sha>..HEAD) or working-tree diff.patch bundle."""
+    """Capture repo-root-normalized (<sha>..HEAD or working-tree) diff.patch bundle."""
     workdir = Path(workdir)
     if not sha or "\0" in sha or sha.startswith("-") or not workdir.is_dir():
         raise ValueError("invalid SHA or missing workdir")
+    base_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
 
-    def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", *args], cwd=str(workdir), capture_output=True, timeout=30)
+    def git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "--no-optional-locks", *args], cwd=str(cwd),
+                              env=env or base_env, capture_output=True, timeout=30)
 
-    if git("rev-parse", "--is-inside-work-tree").stdout.strip() != b"true":
+    top_p = git(workdir, "rev-parse", "--show-toplevel")
+    if top_p.returncode != 0 or not top_p.stdout.strip():
         raise ValueError("workdir is not inside a git work tree")
-    if git("rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").returncode != 0:
+    top = Path(os.fsdecode(top_p.stdout.rstrip(b"\r\n")))
+    if git(top, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").returncode != 0:
         raise ValueError(f"SHA is unreachable: {sha}")
-    head, wt = git("diff", "--binary", sha, "HEAD"), git("diff", "--binary", sha)
-    if head.returncode != 0 or wt.returncode != 0:
-        raise RuntimeError("git diff failed")
-    patch_bytes = wt.stdout if wt.stdout != head.stdout or not head.stdout else head.stdout
-    listed = git("ls-files", "--others", "--exclude-standard", "-z")
-    if listed.returncode != 0:
-        raise RuntimeError("git ls-files untracked failed")
-    for rel_b in listed.stdout.split(b"\0"):
-        if not rel_b:
-            continue
-        rel = rel_b.decode("utf-8", "surrogateescape")
-        full = workdir / rel
-        if full.is_file() and not full.is_symlink():
-            ni = git("diff", "--binary", "--no-index", "--", "/dev/null", rel)
-            if ni.returncode not in (0, 1):
-                raise RuntimeError(f"git diff untracked failed: {rel}")
-            patch_bytes += ni.stdout
+    flags = ("--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--binary")
+    st = git(top, "status", "--porcelain", "--untracked-files=normal")
+    if st.returncode != 0:
+        raise RuntimeError("git status failed")
+    if not st.stdout.strip():
+        head = git(top, "diff", *flags, sha, "HEAD")
+        if head.returncode != 0:
+            raise RuntimeError("git diff failed")
+        patch_bytes = head.stdout
+    else:
+        idx_p, obj_p = git(top, "rev-parse", "--git-path", "index"), git(top, "rev-parse", "--git-path", "objects")
+        if idx_p.returncode != 0 or obj_p.returncode != 0:
+            raise RuntimeError("git rev-parse --git-path failed")
+        real_idx = Path(os.fsdecode(idx_p.stdout.rstrip(b"\r\n")))
+        real_obj = Path(os.fsdecode(obj_p.stdout.rstrip(b"\r\n")))
+        real_idx = real_idx if real_idx.is_absolute() else (top / real_idx).resolve()
+        real_obj = real_obj if real_obj.is_absolute() else (top / real_obj).resolve()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tmp_idx, tmp_obj = td_p / "index", td_p / "objects"
+            for sub in ("info", "pack"):
+                (tmp_obj / sub).mkdir(parents=True)
+            if real_idx.is_file():
+                shutil.copy2(real_idx, tmp_idx)
+            prev_alt = base_env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
+            alts = f"{real_obj}{os.pathsep}{prev_alt}" if prev_alt else str(real_obj)
+            iso_env = {**base_env, "GIT_INDEX_FILE": str(tmp_idx),
+                       "GIT_OBJECT_DIRECTORY": str(tmp_obj),
+                       "GIT_ALTERNATE_OBJECT_DIRECTORIES": alts}
+            if git(top, "add", "-A", env=iso_env).returncode != 0:
+                raise RuntimeError("git add temporary index failed")
+            wt = git(top, "diff", *flags, "--cached", sha, env=iso_env)
+            if wt.returncode != 0:
+                raise RuntimeError("git diff cached failed")
+            patch_bytes = wt.stdout
     patch_path.write_bytes(patch_bytes)
     return patch_bytes
 
