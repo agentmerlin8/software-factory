@@ -172,5 +172,75 @@ def test_pre_review_enforces_auto_discovered_workspace_and_broken_charters(tmp_p
     # Broken workspace.json charter fails closed in pre_review
     (tmp_path / "workspace.json").write_text(json.dumps({"charter": _dict(CHARTER_STATUS="incomplete")}), encoding="utf-8")
     _git_commit(tmp_path, "incomplete ws charter")
-    bad_ws = gates.pre_review(tmp_path, base="HEAD~1", manifest=["workspace.json"], allow_policy_edit=True)
+    bad_ws = gates.pre_review(tmp_path, base="HEAD~1", manifest=["workspace.json"], allow_policy_edit=True, pending_review_count=0)
     assert not bad_ws.passed and bad_ws.checks == {"charter": False}
+
+
+def test_copilot_round1_security_and_governance_edges(tmp_path):
+    from factory.cli import main as cli_main
+
+    # 1. Explicit `"charter": null` in workspace.json fails closed (4734979458)
+    null_ws = tmp_path / "null_ws.json"
+    null_ws.write_text('{"charter": null}\n', encoding="utf-8")
+    with pytest.raises(CharterError):
+        load_workspace_charter(null_ws)
+
+    # 2. Inline backticks in JSON args allowed; malformed closing fence ` ```yaml ` rejected (4734979538)
+    inline_bt = tmp_path / "inline_bt.md"
+    d_bt = _dict(GATES={"build_cmd": None, "test_cmd": ["sh", "-c", "echo ```ok```"], "lint_cmd": None})
+    inline_bt.write_text("# Charter\n```json\n" + json.dumps(d_bt, indent=2) + "\n```\n", encoding="utf-8")
+    assert load_charter(inline_bt).gates.test_cmd == ["sh", "-c", "echo ```ok```"]
+
+    bad_close = tmp_path / "bad_close.md"
+    bad_close.write_text("# Charter\n```json\n" + json.dumps(_dict()) + "\n```yaml\n", encoding="utf-8")
+    with pytest.raises(CharterError):
+        load_charter(bad_close)
+
+    # 3. CI workflow protection (4734979435), self-mod BEFORE charter test_cmd execution (4734979516),
+    #    charter deletion blocked (4734979484), pending_review_count required via CLI (4734979556),
+    #    and explicit allow_existing_test_edits=True preserved on load-bearing change (4734979569).
+    repo = tmp_path / "gov_repo"
+    repo.mkdir()
+    _git_init(repo)
+    (repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n", encoding="utf-8")
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / "factory").mkdir()
+    (repo / "factory" / "controller.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_ctrl.py").write_text("import sys; sys.path.insert(0, '.'); from factory.controller import X\ndef test_x(): assert X == 1\n", encoding="utf-8")
+    (repo / "CHARTER.md").write_text("# Charter\n```json\n" + json.dumps(_dict()) + "\n```\n", encoding="utf-8")
+    _git_commit(repo, "base")
+
+    # 3a. Unapproved workflow edit blocked
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: Hacked\n", encoding="utf-8")
+    _git_commit(repo, "hack ci")
+    assert check_self_modification(repo, "HEAD~1")[0] is False
+
+    # 3b. Unapproved CHARTER.md edit injecting malicious test_cmd MUST NOT execute test_cmd!
+    subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True)
+    marker = repo / "rce_ran.txt"
+    evil_dict = _dict(GATES={"build_cmd": None, "test_cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('pwn')"], "lint_cmd": None})
+    (repo / "CHARTER.md").write_text("# Charter\n```json\n" + json.dumps(evil_dict) + "\n```\n", encoding="utf-8")
+    _git_commit(repo, "evil charter")
+    r_evil = gates.pre_review(repo, base="HEAD~1", manifest=["CHARTER.md"], pending_review_count=0)
+    assert not r_evil.passed and r_evil.checks.get("self_modification") is False
+    assert not marker.exists(), "Unapproved charter test_cmd executed before self_modification guard!"
+
+    # 3c. Deleting CHARTER.md without allow_policy_edit is blocked (not treated as unchartered!)
+    subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True)
+    (repo / "CHARTER.md").unlink()
+    _git_commit(repo, "delete charter")
+    r_del = gates.pre_review(repo, base="HEAD~1", manifest=["CHARTER.md"], skip_build=True, test_cmd=["true"])
+    assert not r_del.passed and r_del.checks.get("self_modification") is False
+
+    # 3d. Approved load-bearing change + explicit allow_existing_test_edits=True + missing pending_review_count check
+    subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True)
+    (repo / "factory" / "controller.py").write_text("X = 2\n", encoding="utf-8")
+    (repo / "tests" / "test_ctrl.py").write_text("import sys; sys.path.insert(0, '.'); from factory.controller import X\ndef test_x(): assert X == 2\n", encoding="utf-8")
+    _git_commit(repo, "load bearing + approved test edit")
+    r_no_cnt = gates.pre_review(repo, base="HEAD~1", manifest=["factory/controller.py", "tests/test_ctrl.py"], allow_existing_test_edits=True)
+    assert not r_no_cnt.passed and r_no_cnt.checks["backpressure"] is False  # None pending_review_count rejected!
+    r_ok = gates.pre_review(repo, base="HEAD~1", manifest=["factory/controller.py", "tests/test_ctrl.py"], allow_existing_test_edits=True, pending_review_count=1)
+    assert r_ok.passed, r_ok.failures
+    assert cli_main(["gate", "--workdir", str(repo), "--base", "HEAD~1", "--manifest", "factory/controller.py,tests/test_ctrl.py", "--pending-reviews", "4"]) == 1

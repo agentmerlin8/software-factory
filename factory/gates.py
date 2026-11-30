@@ -123,7 +123,7 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
                test_cmd: list[str] | None = None,
                allow_existing_test_edits: bool = False,
                charter=None, allow_policy_edit: bool = False,
-               pending_review_count: int = 0) -> GateResult:
+               pending_review_count: int | None = None) -> GateResult:
     """Run all gates; return a named result. Fail-closed: any failure blocks."""
     workdir = Path(workdir)
     checks: dict[str, bool] = {}
@@ -140,7 +140,7 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
         elif not isinstance(charter, Charter):
             return GateResult(False, {"charter": False}, ["charter: invalid charter object"])
     else:
-        from .charter import CharterError, load_charter, load_workspace_charter
+        from .charter import CharterError, had_baseline_charter, load_charter, load_workspace_charter
         try:
             md_ch = load_charter(charter_path) if (charter_path.exists() or charter_path.is_symlink()) else None
             ws_ch = load_workspace_charter(ws_path)
@@ -149,11 +149,20 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
             charter = md_ch or ws_ch
         except CharterError as exc:
             return GateResult(False, {"charter": False}, [f"charter: {exc}"])
+        if charter is None and had_baseline_charter(workdir, base):
+            if not allow_policy_edit:
+                return GateResult(False, {"charter": False, "self_modification": False},
+                                  ["self_modification: unapproved removal of repository charter"])
+            checks["self_modification"] = True
 
-    eff_build_cmd = build_cmd
-    eff_test_cmd = test_cmd
+    eff_build_cmd, eff_test_cmd = build_cmd, test_cmd
     if charter is not None:
+        from .charter import check_self_modification
         checks["charter"] = True
+        sm_ok, sm_detail = check_self_modification(workdir, base, charter, allow_policy_edit=allow_policy_edit)
+        checks["self_modification"] = sm_ok
+        if not sm_ok:
+            return GateResult(False, checks, [f"self_modification: {sm_detail}"])
         if eff_build_cmd is None and charter.gates.build_cmd is not None:
             eff_build_cmd = charter.gates.build_cmd
         if eff_test_cmd is None and charter.gates.test_cmd is not None:
@@ -185,10 +194,7 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
         _, d_entries, d_err = _diff_entries(workdir, base)
         touched = list(manifest) + [p for _, ps in d_entries for p in ps]
         evaluation = evaluate_paths(charter, touched)
-        if d_err or evaluation.load_bearing:
-            u_allow = False
-        elif not charter.tests_are_load_bearing and not allow_existing_test_edits:
-            u_allow = True
+        u_allow = False if d_err else (True if allow_existing_test_edits else (not evaluation.load_bearing and not charter.tests_are_load_bearing))
     u_ok, u_detail = check_untouched_tests(workdir, base, allow_existing_test_edits=u_allow)
     pres = prove_new_tests(workdir, base, test_cmd=eff_test_cmd)
 
@@ -225,14 +231,8 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
         failures.append(f"pr_size: {sres.named_failures()}")
 
     if charter is not None:
-        from .charter import check_backpressure, check_self_modification
-        sm_ok, sm_detail = check_self_modification(workdir, base, charter,
-                                                   allow_policy_edit=allow_policy_edit)
-        checks["self_modification"] = sm_ok
-        if not sm_ok:
-            failures.append(f"self_modification: {sm_detail}")
-        bp = check_backpressure(charter, pending_review_count,
-                                sres.product + sres.visual)
+        from .charter import check_backpressure
+        bp = check_backpressure(charter, pending_review_count, sres.product + sres.visual)
         checks["backpressure"] = bp.passed
         if not bp.passed:
             failures.append("backpressure: " + "; ".join(bp.failures))
