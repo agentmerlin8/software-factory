@@ -104,7 +104,7 @@ Obsidian renders beyond one status file. Full vision = north star, post-v1.
 | #12 | PROD-1: Factory dashboard | In Progress | Merging | `DSH-5` PR #5 open in `agentmerlin8/factory-dashboard` |
 | #3–#9 | v1 Walking Skeleton (`SKEL-1..5`, `EXP-1..2`) | Done | Done | Complete 2026-11-15; all 3 hypotheses proven |
 
-**Current state:** `FTR-BKO` (#13) is complete (`296 passed, 8 skipped`). Next factory run is owner-directed (e.g., resuming `PROD-1` #12 or ADO shift-left pilot).
+**Current state:** `FTR-BKO` (#13) is complete (`296 passed, 8 skipped`). **NEXT SESSION HANDOFF:** See **`HANDOFF-MIE-TEST-RUN.md`** — Randy wants to test-drive the upgraded Software Factory with Merlin's guidance to build real software for **Media Ingestion Engine (`~/media-ingestion-engine`)**.
 Note on board sync: `.github/workflows/auto-add-to-board.yml` currently references retired `BOARD_PAT`, so update Project #5 (`PVT_kwDOFE6csM4Brohy`) item `Status` and `Stage` fields directly via `gh api graphql` at each stage transition.
 EXP-1/EXP-2/EXP-3 are DONE (2026-11-14) — results in `docs/experiments/`.
 Key findings that shape the build: (a) repo is now PUBLIC (Randy's call) —
