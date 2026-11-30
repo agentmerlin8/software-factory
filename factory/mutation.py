@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,7 +38,7 @@ from typing import Callable
 
 @dataclass
 class MutationResult:
-    verdict: str            # verified | test-too-weak | test-broken | inconclusive
+    verdict: str            # verified | test-too-weak | test-broken | test-passed-without-fix | misconfigured | inconclusive
     mutant_failed: bool
     fixed_passed: bool
     detail: str = ""
@@ -401,3 +402,121 @@ def verify_regression(workdir: Path, *, mutate: Callable[[], None],
         "inconclusive", False, False,
         f"test failed on both (mutant={mutant_code}, fixed={fixed_code}); "
         f"check the suite baseline first")
+
+
+def _diff_entries(workdir: Path, base: str) -> tuple[str | None, list[tuple[str, list[str]]], str | None]:
+    if not base or base.startswith("-"):
+        return None, [], "misconfigured: invalid base ref"
+    inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"],
+                            cwd=str(workdir), capture_output=True)
+    if inside.returncode != 0 or inside.stdout.strip() != b"true":
+        return None, [], "misconfigured: workdir is not inside a git work tree"
+    st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
+                        cwd=str(workdir), capture_output=True)
+    if st.returncode != 0 or st.stdout.strip():
+        return None, [], "misconfigured: working tree is not clean"
+    mb = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=str(workdir), capture_output=True)
+    merge_base = mb.stdout.strip().decode(errors="replace") if mb.returncode == 0 else ""
+    if not merge_base:
+        return None, [], f"misconfigured: merge-base failed for {base}"
+    p = subprocess.run(["git", "diff", "--name-status", "-z", "--find-renames", merge_base, "HEAD"],
+                       cwd=str(workdir), capture_output=True)
+    if p.returncode != 0:
+        return None, [], "misconfigured: git diff failed"
+    entries: list[tuple[str, list[str]]] = []
+    toks, i = p.stdout.split(b"\0"), 0
+    while i < len(toks) and toks[i]:
+        kind = toks[i].decode(errors="replace")[:1]
+        n_paths = 2 if kind in ("R", "C") else 1
+        if i + n_paths >= len(toks):
+            return None, [], "misconfigured: malformed git diff status"
+        entries.append((kind, [toks[i + k].decode(errors="replace") for k in range(1, n_paths + 1)]))
+        i += 1 + n_paths
+    return merge_base, entries, None
+
+
+def _restore_head(workdir: Path) -> None:
+    subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=str(workdir), capture_output=True)
+    subprocess.run(["git", "clean", "-fd"], cwd=str(workdir), capture_output=True)
+    for cache in workdir.rglob("__pycache__"):
+        if cache.is_dir():
+            shutil.rmtree(cache, ignore_errors=True)
+
+
+def check_untouched_tests(workdir: Path, base: str,
+                          *, allow_existing_test_edits: bool = False) -> tuple[bool, str]:
+    _, entries, error = _diff_entries(Path(workdir), base)
+    if error:
+        return False, error
+    from .pr_size import DiffStat
+    if not allow_existing_test_edits:
+        for kind, paths in entries:
+            if kind == "R" and DiffStat(paths[0], 0, 0).is_test:
+                return False, f"pre-existing test edit blocked: {paths[0]} -> {paths[1]}"
+            if kind in ("M", "D", "T") and DiffStat(paths[0], 0, 0).is_test:
+                return False, f"pre-existing test edit blocked: {paths[0]}"
+    return True, "untouched test files gate passed"
+
+
+def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
+                    timeout_s: int = 300) -> MutationResult:
+    workdir = Path(workdir)
+    merge_base, entries, error = _diff_entries(workdir, base)
+    if error or not merge_base:
+        return MutationResult("misconfigured", False, False, error or "invalid base")
+    from .pr_size import DiffStat
+    test_files: list[str] = []
+    non_test_paths: list[str] = []
+    for kind, paths in entries:
+        for path in paths:
+            if not DiffStat(path, 0, 0).is_test and path not in non_test_paths:
+                non_test_paths.append(path)
+        if kind in ("A", "M", "C", "R", "T") and DiffStat(paths[-1], 0, 0).is_test and (workdir / paths[-1]).exists():
+            if paths[-1] not in test_files:
+                test_files.append(paths[-1])
+    if not non_test_paths or not test_files:
+        return MutationResult("verified", False, True, "no paired non-test and test changes; proof skipped")
+    patch = subprocess.run(["git", "diff", "--binary", merge_base, "HEAD", "--", *non_test_paths],
+                           cwd=str(workdir), capture_output=True)
+    if patch.returncode != 0 or not patch.stdout:
+        return MutationResult("misconfigured", False, False, "failed to build non-test diff")
+    base_cmd = list(test_cmd) if test_cmd is not None else ["npx", "vitest", "run"]
+    run_cmd = base_cmd if any(tf in base_cmd for tf in test_files) else [*base_cmd, *test_files]
+    reverted = False
+    try:
+        ap = subprocess.run(["git", "apply", "-R", "--binary"], input=patch.stdout,
+                            cwd=str(workdir), capture_output=True)
+        if ap.returncode != 0:
+            return MutationResult("misconfigured", False, False, "reverse patch failed")
+        reverted = True
+        m_code, m_out = _run(run_cmd, workdir, timeout_s)
+    finally:
+        if reverted:
+            rp = subprocess.run(["git", "apply", "--binary"], input=patch.stdout,
+                                cwd=str(workdir), capture_output=True)
+            st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
+                                cwd=str(workdir), capture_output=True)
+            if rp.returncode != 0 or st.stdout.strip():
+                _restore_head(workdir)
+            else:
+                for cache in workdir.rglob("__pycache__"):
+                    if cache.is_dir():
+                        shutil.rmtree(cache, ignore_errors=True)
+    if m_code == 124:
+        return MutationResult("inconclusive", False, False, f"timeout after {timeout_s}s")
+    if m_code == 127:
+        return MutationResult("misconfigured", False, False, m_out[-200:])
+    try:
+        f_code, _ = _run(run_cmd, workdir, timeout_s)
+    finally:
+        st2 = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
+                             cwd=str(workdir), capture_output=True)
+        if st2.stdout.strip():
+            _restore_head(workdir)
+    if f_code != 0:
+        return MutationResult("inconclusive", m_code != 0, False, f"tests fail on fixed HEAD (exit={f_code})")
+    if m_code == 0:
+        return MutationResult("test-passed-without-fix", False, True, "tests passed with non-test changes reverted")
+    return MutationResult("verified", True, True,
+                          "new/changed tests fail without non-test changes and pass with them",
+                          _failed_names(m_out))

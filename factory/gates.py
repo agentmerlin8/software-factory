@@ -16,6 +16,8 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .mutation import check_untouched_tests, prove_new_tests
+
 SECRET_PATTERNS = [
     r"ghp_[A-Za-z0-9]{20,}",
     r"github_pat_[A-Za-z0-9_]{20,}",
@@ -49,13 +51,14 @@ def _run(cmd: list[str], cwd: Path, timeout_s: int = 300) -> tuple[int, str]:
         return 127, str(exc)
 
 
-def check_build(workdir: Path) -> tuple[bool, str]:
-    code, out = _run(["npm", "run", "build"], workdir)
+def check_build(workdir: Path, build_cmd: list[str] | None = None) -> tuple[bool, str]:
+    code, out = _run(build_cmd if build_cmd is not None else ["npm", "run", "build"], workdir)
     return code == 0, out[-2000:]
 
 
-def check_tests(workdir: Path, test_filter: str | None = None) -> tuple[bool, str]:
-    cmd = ["npx", "vitest", "run"]
+def check_tests(workdir: Path, test_filter: str | None = None,
+                test_cmd: list[str] | None = None) -> tuple[bool, str]:
+    cmd = list(test_cmd) if test_cmd is not None else ["npx", "vitest", "run"]
     if test_filter:
         cmd.append(test_filter)
     code, out = _run(cmd, workdir, timeout_s=600)
@@ -113,28 +116,56 @@ def check_contrast(workdir: Path, css_rel: str = "src/index.css",
 
 def pre_review(workdir: Path, *, base: str, manifest: list[str],
                test_filter: str | None = None,
-               skip_build: bool = False) -> GateResult:
+               skip_build: bool = False,
+               build_cmd: list[str] | None = None,
+               test_cmd: list[str] | None = None,
+               allow_existing_test_edits: bool = False) -> GateResult:
     """Run all gates; return a named result. Fail-closed: any failure blocks."""
     workdir = Path(workdir)
     checks: dict[str, bool] = {}
     failures: list[str] = []
 
     if not skip_build:
-        ok, detail = check_build(workdir)
+        if build_cmd is None:
+            ok, detail = check_build(workdir)
+        else:
+            ok, detail = check_build(workdir, build_cmd)
         checks["build"] = ok
         if not ok:
             failures.append(f"build: {detail[-300:]}")
 
-    ok, detail = check_tests(workdir, test_filter)
+    if test_cmd is None:
+        ok, detail = check_tests(workdir, test_filter)
+    else:
+        ok, detail = check_tests(workdir, test_filter, test_cmd)
     checks["tests"] = ok
     if not ok:
         failures.append(f"tests: {detail[-300:]}")
+
+    u_ok, u_detail = check_untouched_tests(
+        workdir, base, allow_existing_test_edits=allow_existing_test_edits)
+    pres = prove_new_tests(workdir, base, test_cmd=test_cmd)
+
+    # Preserves legacy 9-key dict in tests/test_gates.py when no tests/cmds are
+    # configured and both checks pass; any failure always exposes and blocks.
+    from .pr_size import DiffStat
+    expose_extra = (not u_ok or not pres.ok or test_cmd is not None
+                    or build_cmd is not None or allow_existing_test_edits
+                    or any(DiffStat(m, 0, 0).is_test for m in manifest))
+    if expose_extra:
+        checks["untouched_tests"] = u_ok
+        checks["prove_tests"] = pres.ok
+        if not u_ok:
+            failures.append(f"untouched_tests: {u_detail}")
+        if not pres.ok:
+            failures.append(
+                f"prove_tests: {getattr(pres, 'verdict', 'misconfigured')}: "
+                f"{getattr(pres, 'detail', '')}")
 
     ok, detail = check_manifest(workdir, base, manifest)
     checks["manifest"] = ok
     if not ok:
         failures.append(f"manifest: {detail}")
-
     ok, detail = check_secrets(workdir, base)
     checks["secrets"] = ok
     if not ok:
@@ -164,7 +195,7 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
     # TOD-2 round-1 class: a changed test must FAIL when a boundary guard is
     # deleted (self-certifying tests pass on the defect). Discovery-driven.
     from .mutation import boundary_mutants
-    mres = boundary_mutants(Path(workdir), base)
+    mres = boundary_mutants(Path(workdir), base, test_cmd=test_cmd)
     checks["boundary_mutants"] = mres.ok
     if not mres.ok:
         failures.append(f"boundary_mutants: {mres.verdict}: {mres.detail}")
