@@ -60,22 +60,30 @@ class DispatchResult:
         return float(c) if c is not None else None
 
 
+def _valid_token(value: object) -> bool:
+    return (isinstance(value, str) and bool(value)
+            and value == value.strip()
+            and not any(c.isspace() or ord(c) < 32 for c in value)
+            and not value.startswith("-"))
+
+
 def build_command(package_text: str, model: str, workdir: Path,
-                  usage_path: Path, toolsets: str = "terminal,file") -> list[str]:
-    return [
-        "hermes",
-        "--usage-file", str(usage_path),
-        "-z", package_text,
-        "-m", model,
-        "-t", toolsets,
-        "--in", str(workdir),
-        "--yolo",
-    ]
+                  usage_path: Path, toolsets: str = "terminal,file",
+                  provider: str | None = None) -> list[str]:
+    if not _valid_token(model):
+        raise AdapterError(f"invalid model token: {model!r}")
+    if provider is not None and not _valid_token(provider):
+        raise AdapterError(f"invalid provider token: {provider!r}")
+    cmd = ["hermes", "--usage-file", str(usage_path), "-z", package_text]
+    if provider is not None:
+        cmd += ["--provider", provider]
+    cmd += ["-m", model, "-t", toolsets, "--in", str(workdir), "--yolo"]
+    return cmd
 
 
 def run(package_path: Path, *, model: str, workdir: Path,
         usage_path: Path, toolsets: str = "terminal,file",
-        timeout_s: int = 900) -> DispatchResult:
+        provider: str | None = None, timeout_s: int = 900) -> DispatchResult:
     """Execute one dispatch. Returns result + harvested usage."""
     package_path = Path(package_path)
     workdir = Path(workdir)
@@ -99,7 +107,7 @@ def run(package_path: Path, *, model: str, workdir: Path,
             "also embedded in that file; do not skip any section. Begin now.")
     else:
         prompt = text
-    cmd = build_command(prompt, model, workdir, usage_path, toolsets)
+    cmd = build_command(prompt, model, workdir, usage_path, toolsets, provider)
     start = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,

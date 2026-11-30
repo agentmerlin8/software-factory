@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__
@@ -19,6 +22,7 @@ from .dispatch import seal
 from .spec import check_story
 from .findings import FindingsLog
 from .adapters import hermes
+from .policy import PolicyError, load_policy
 
 
 def _default_ledger() -> Path:
@@ -143,57 +147,142 @@ def cmd_findings(args) -> int:
     return 0
 
 
+def _capture_diff_patch(workdir: Path, sha: str, patch_path: Path) -> bytes:
+    """Capture repo-root-normalized (<sha>..HEAD or working-tree) diff.patch bundle."""
+    workdir = Path(workdir)
+    if not sha or "\0" in sha or sha.startswith("-") or not workdir.is_dir():
+        raise ValueError("invalid SHA or missing workdir")
+    base_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+
+    def git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "--no-optional-locks", *args], cwd=str(cwd),
+                              env=env or base_env, capture_output=True, timeout=30)
+
+    top_p = git(workdir, "rev-parse", "--show-toplevel")
+    if top_p.returncode != 0 or not top_p.stdout.strip():
+        raise ValueError("workdir is not inside a git work tree")
+    top = Path(os.fsdecode(top_p.stdout.rstrip(b"\r\n")))
+    if git(top, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").returncode != 0:
+        raise ValueError(f"SHA is unreachable: {sha}")
+    flags = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
+             "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "--binary")
+    st = git(top, "status", "--porcelain", "--untracked-files=normal")
+    if st.returncode != 0:
+        raise RuntimeError("git status failed")
+    if not st.stdout.strip():
+        head = git(top, "diff", *flags, sha, "HEAD")
+        if head.returncode != 0:
+            raise RuntimeError("git diff failed")
+        patch_bytes = head.stdout
+    else:
+        idx_p, obj_p = git(top, "rev-parse", "--git-path", "index"), git(top, "rev-parse", "--git-path", "objects")
+        if idx_p.returncode != 0 or obj_p.returncode != 0:
+            raise RuntimeError("git rev-parse --git-path failed")
+        real_idx = Path(os.fsdecode(idx_p.stdout.rstrip(b"\r\n")))
+        real_obj = Path(os.fsdecode(obj_p.stdout.rstrip(b"\r\n")))
+        real_idx = real_idx if real_idx.is_absolute() else (top / real_idx).resolve()
+        real_obj = real_obj if real_obj.is_absolute() else (top / real_obj).resolve()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tmp_idx, tmp_obj = td_p / "index", td_p / "objects"
+            for sub in ("info", "pack"):
+                (tmp_obj / sub).mkdir(parents=True)
+            if real_idx.is_file():
+                shutil.copy2(real_idx, tmp_idx)
+            prev_alt = base_env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
+            alts = f"{real_obj}{os.pathsep}{prev_alt}" if prev_alt else str(real_obj)
+            iso_env = {**base_env, "GIT_INDEX_FILE": str(tmp_idx),
+                       "GIT_OBJECT_DIRECTORY": str(tmp_obj),
+                       "GIT_ALTERNATE_OBJECT_DIRECTORIES": alts}
+            if git(top, "add", "-A", env=iso_env).returncode != 0:
+                raise RuntimeError("git add temporary index failed")
+            wt = git(top, "diff", *flags, "--cached", sha, env=iso_env)
+            if wt.returncode != 0:
+                raise RuntimeError("git diff cached failed")
+            patch_bytes = wt.stdout
+    patch_path.write_bytes(patch_bytes)
+    return patch_bytes
+
+
 def cmd_dispatch(args) -> int:
     """Seal a package and (unless --dry-run) run it via the Hermes adapter."""
-    led = Ledger(Path(args.ledger))
-    inputs = {}
-    if args.story_file:
-        inputs["story"] = Path(args.story_file).read_text(encoding="utf-8")
-    if args.design_file:
-        inputs["design"] = Path(args.design_file).read_text(encoding="utf-8")
-    for extra in (args.input or []):
-        label, _, path = extra.partition("=")
-        inputs[label] = Path(path).read_text(encoding="utf-8")
+    if not args.story or any(c in args.story for c in "/\\*?[]\0") or ".." in args.story:
+        print("REFUSED: unsafe story filename token", file=sys.stderr)
+        return 2
+    ws_arg = getattr(args, "workspace", None)
+    try:
+        policy = load_policy(Path(ws_arg) if ws_arg is not None else None, must_exist=ws_arg is not None)
+        route = policy.resolve_route(args.role, cli_model=args.model, cli_provider=getattr(args, "provider", None))
+        inputs = {}
+        if args.story_file:
+            inputs["story"] = Path(args.story_file).read_text(encoding="utf-8")
+        if args.design_file:
+            inputs["design"] = Path(args.design_file).read_text(encoding="utf-8")
+        for extra in (args.input or []):
+            label, sep, path = extra.partition("=")
+            if not sep or not label or not path:
+                raise PolicyError(f"invalid --input {extra!r}; expected label=path")
+            inputs[label] = Path(path).read_text(encoding="utf-8")
+    except (PolicyError, OSError, UnicodeDecodeError) as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
     if args.role == "coder" and args.story_file and not args.skip_spec_check:
-        spec = check_story(Path(args.story_file).read_text(encoding="utf-8"))
+        spec = check_story(inputs["story"])
         if not spec.passed:
             print(f"REFUSED: story spec fails planning checks: {spec.named_failures()}",
                   file=sys.stderr)
             return 2
         for w in spec.warnings:
             print(f"warning: {w}", file=sys.stderr)
-    pkg = seal(story=args.story, role=args.role, model=args.model,
+    led = Ledger(Path(args.ledger))
+    pkg = seal(story=args.story, role=args.role, model=route.model,
                instruction=args.instruction, inputs=inputs,
                expected_outputs=args.outputs.split(","),
                repo=args.repo, sha=args.sha,
                manifest=args.manifest.split(","))
     dispatch_dir = Path(args.dispatch_dir).resolve()
-    seq = len(list(dispatch_dir.glob(f"{args.story}-{args.role}-*.md"))) + 1 \
-        if dispatch_dir.exists() else 1
+    pat = re.compile(rf"^{re.escape(args.story)}-{re.escape(args.role)}-(\d+)\.")
+    seq = max((int(m.group(1)) for e in dispatch_dir.iterdir() if (m := pat.match(e.name))),
+              default=0) + 1 if dispatch_dir.exists() else 1
     path = pkg.write(dispatch_dir, seq)
     led.append("dispatch_sealed", story=args.story, role=args.role,
-               repo=args.repo, sha=args.sha, model=args.model,
-               detail={"package": str(path), "sha256": pkg.sha256})
+               repo=args.repo, sha=args.sha, model=route.model,
+               detail={"package": str(path), "sha256": pkg.sha256,
+                       "provider": route.provider, "model": route.model})
     print(f"sealed {path} (sha256 {pkg.sha256[:12]}…)")
     if args.dry_run:
         print("dry-run: not executing")
         return 0
     usage_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.usage.json"
     led.append("dispatch_started", story=args.story, role=args.role,
-               model=args.model, detail={"package": str(path)})
-    res = hermes.run(path, model=args.model, workdir=Path(args.workdir),
-                     usage_path=usage_path, toolsets=args.toolsets,
-                     timeout_s=args.timeout)
+               model=route.model, detail={"package": str(path),
+                                          "provider": route.provider, "model": route.model})
+    try:
+        res = hermes.run(path, model=route.model, workdir=Path(args.workdir),
+                         usage_path=usage_path, toolsets=args.toolsets,
+                         provider=route.provider, timeout_s=args.timeout)
+    except (OSError, hermes.AdapterError) as exc:
+        led.append("dispatch_completed", story=args.story, role=args.role,
+                   model=route.model, outcome="fail",
+                   detail={"error": str(exc), "provider": route.provider, "model": route.model})
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
     # persist the dispatch transcript (reviewer verdicts live in stdout)
     out_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.output.txt"
     out_path.write_text(res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else ""),
                         encoding="utf-8")
+    patch_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.diff.patch"
+    detail = {"exit": res.exit_code, "usage": str(usage_path), "output": str(out_path),
+              "provider": route.provider, "model": res.model or route.model}
+    try:
+        detail["diff_patch_bytes"] = len(_capture_diff_patch(Path(args.workdir), args.sha, patch_path))
+        detail["diff_patch"] = str(patch_path)
+    except Exception as exc:
+        detail["diff_patch_error"] = str(exc)
     led.append("dispatch_completed", story=args.story, role=args.role,
-               model=res.model or args.model, tokens=res.tokens,
+               model=res.model or route.model, tokens=res.tokens,
                cost_usd=res.cost_usd, wall_s=res.wall_s,
-               outcome="ok" if res.ok else "fail",
-               detail={"exit": res.exit_code, "usage": str(usage_path),
-                       "output": str(out_path)})
+               outcome="ok" if res.ok else "fail", detail=detail)
     print(f"exit={res.exit_code} wall={res.wall_s:.1f}s "
           f"tokens={res.tokens} model={res.model}")
     if not res.ok:
@@ -305,7 +394,8 @@ def main(argv: list[str] | None = None) -> int:
     dp = sub.add_parser("dispatch")
     dp.add_argument("--ledger", default=str(_default_ledger()))
     dp.add_argument("--story", required=True); dp.add_argument("--role", required=True)
-    dp.add_argument("--model", required=True); dp.add_argument("--instruction", required=True)
+    dp.add_argument("--model", default=None); dp.add_argument("--provider", default=None)
+    dp.add_argument("--workspace", default=None); dp.add_argument("--instruction", required=True)
     dp.add_argument("--story-file", default=None); dp.add_argument("--design-file", default=None)
     dp.add_argument("--input", action="append", default=None,
                     help="extra pinned input as label=path (repeatable)")
