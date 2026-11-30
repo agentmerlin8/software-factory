@@ -234,13 +234,23 @@ def test_copilot_round1_security_and_governance_edges(tmp_path):
     r_del = gates.pre_review(repo, base="HEAD~1", manifest=["CHARTER.md"], skip_build=True, test_cmd=["true"])
     assert not r_del.passed and r_del.checks.get("self_modification") is False
 
-    # 3d. Approved load-bearing change + explicit allow_existing_test_edits=True + missing pending_review_count check
+    # 3d. Approved load-bearing change (`factory/controller.py` is ALSO self-mod protected now -> pass allow_policy_edit=True!)
     subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True)
     (repo / "factory" / "controller.py").write_text("X = 2\n", encoding="utf-8")
     (repo / "tests" / "test_ctrl.py").write_text("import sys; sys.path.insert(0, '.'); from factory.controller import X\ndef test_x(): assert X == 2\n", encoding="utf-8")
     _git_commit(repo, "load bearing + approved test edit")
-    r_no_cnt = gates.pre_review(repo, base="HEAD~1", manifest=["factory/controller.py", "tests/test_ctrl.py"], allow_existing_test_edits=True)
+    r_no_cnt = gates.pre_review(repo, base="HEAD~1", manifest=["factory/controller.py", "tests/test_ctrl.py"], allow_policy_edit=True, allow_existing_test_edits=True)
     assert not r_no_cnt.passed and r_no_cnt.checks["backpressure"] is False  # None pending_review_count rejected!
-    r_ok = gates.pre_review(repo, base="HEAD~1", manifest=["factory/controller.py", "tests/test_ctrl.py"], allow_existing_test_edits=True, pending_review_count=1)
+    r_ok = gates.pre_review(repo, base="HEAD~1", manifest=["factory/controller.py", "tests/test_ctrl.py"], allow_policy_edit=True, allow_existing_test_edits=True, pending_review_count=1)
     assert r_ok.passed, r_ok.failures
-    assert cli_main(["gate", "--workdir", str(repo), "--base", "HEAD~1", "--manifest", "factory/controller.py,tests/test_ctrl.py", "--pending-reviews", "4"]) == 1
+    assert cli_main(["gate", "--workdir", str(repo), "--base", "HEAD~1", "--manifest", "factory/controller.py,tests/test_ctrl.py", "--allow-policy-edit", "--pending-reviews", "4"]) == 1
+
+    # 3e. Policy/mutation/pr_size modules protected from unapproved self-modification + NUL cmd arg rejected + non-load-bearing oss human_diff_review preserved
+    subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True)
+    (repo / "factory" / "mutation.py").write_text("M = 1\n", encoding="utf-8")
+    _git_commit(repo, "touch mutation")
+    assert check_self_modification(repo, "HEAD~1")[0] is False
+    with pytest.raises(CharterError):
+        parse_charter_dict(_dict(GATES={"build_cmd": None, "test_cmd": ["pytest", "bad\x00arg"], "lint_cmd": None}))
+    oss_plan = risk.review_plan("small", charter=parse_charter_dict(_dict(TIER="oss")), manifest=["src/app.py"])
+    assert oss_plan == {"plan_review": False, "reviewers": 1, "gate_mode": "full", "human_diff_review": True}

@@ -27,8 +27,10 @@ _ROOT_KEYS = {"CHARTER_STATUS", "TIER", "TESTS_ARE_LOAD_BEARING", "LOAD_BEARING"
 _GATE_KEYS = {"build_cmd", "test_cmd", "lint_cmd"}
 _STOP_KEYS = {"max_changed_lines", "max_pending_reviews"}
 PROTECTED_SELF_MOD_GLOBS = (
-    "CHARTER.md", "controller-policy.json", "workspace.json",
-    ".factory/**", ".github/workflows/**", "factory/gates.py", "factory/charter.py",
+    "CHARTER.md", "controller-policy.json", "workspace.json", ".factory/**", ".github/workflows/**",
+    "factory/gates.py", "factory/charter.py", "factory/policy.py", "factory/mutation.py",
+    "factory/pr_size.py", "factory/risk.py", "factory/security.py", "factory/announcements.py",
+    "factory/boundaries.py", "factory/controller.py",
 )
 
 
@@ -107,17 +109,15 @@ def _parse_block(block: str) -> dict[str, object]:
 
 
 def _cmd(value: object, name: str) -> list[str] | None:
-    if value is None:
-        return None
-    if not isinstance(value, list) or not value or any(not isinstance(v, str) or not v.strip() for v in value):
-        raise CharterError(f"{name} must be null or a non-empty list[str]")
+    if value is None: return None
+    if not isinstance(value, list) or not value or any(not isinstance(v, str) or not v.strip() or "\x00" in v for v in value):
+        raise CharterError(f"{name} must be null or a non-empty list[str] without NUL bytes")
     return list(value)
 
 
 def _norm_rel(raw: str) -> str:
     p = raw.replace("\\", "/").strip()
-    while p.startswith("./"):
-        p = p[2:]
+    while p.startswith("./"): p = p[2:]
     return p
 
 
@@ -151,13 +151,10 @@ def parse_charter_dict(data: object) -> Charter:
 def _read_regular_utf8(path: Path, label: str) -> str:
     p = Path(path)
     try:
-        if p.is_symlink() or not p.is_file():
-            raise CharterError(f"{label} missing or not a regular file")
+        if p.is_symlink() or not p.is_file(): raise CharterError(f"{label} missing or not a regular file")
         return p.read_text(encoding="utf-8")
-    except CharterError:
-        raise
-    except (OSError, UnicodeDecodeError) as exc:
-        raise CharterError(f"cannot read {label}: {exc}") from exc
+    except CharterError: raise
+    except (OSError, UnicodeDecodeError) as exc: raise CharterError(f"cannot read {label}: {exc}") from exc
 
 
 def load_charter(path: Path) -> Charter:
@@ -166,24 +163,19 @@ def load_charter(path: Path) -> Charter:
 
 def load_workspace_charter(workspace_path: Path) -> Charter | None:
     p = Path(workspace_path)
-    if not p.exists() and not p.is_symlink():
-        return None
+    if not p.exists() and not p.is_symlink(): return None
     data = _loads_strict(_read_regular_utf8(p, "workspace.json"))
-    if not isinstance(data, dict):
-        raise CharterError("workspace.json must be an object")
+    if not isinstance(data, dict): raise CharterError("workspace.json must be an object")
     return None if "charter" not in data else parse_charter_dict(data["charter"])
 
 
 def had_baseline_charter(workdir: Path, base: str) -> bool:
     from .mutation import _diff_entries, _git_bytes
     merge_base, _, err = _diff_entries(Path(workdir), base)
-    if err or not merge_base:
-        return False
-    if _git_bytes(Path(workdir), ["cat-file", "-e", f"{merge_base}:CHARTER.md"])[0] == 0:
-        return True
+    if err or not merge_base: return False
+    if _git_bytes(Path(workdir), ["cat-file", "-e", f"{merge_base}:CHARTER.md"])[0] == 0: return True
     rc, raw, _ = _git_bytes(Path(workdir), ["show", f"{merge_base}:workspace.json"])
-    if rc != 0:
-        return False
+    if rc != 0: return False
     try:
         ws = json.loads(raw.decode("utf-8"))
         return isinstance(ws, dict) and "charter" in ws
@@ -234,16 +226,13 @@ def check_self_modification(workdir: Path, base: str, charter: Charter | None = 
                             *, allow_policy_edit: bool = False) -> tuple[bool, str]:
     from .mutation import _diff_entries, _git_bytes
     merge_base, entries, error = _diff_entries(Path(workdir), base)
-    if error or not merge_base:
-        return False, error or "invalid base"
-    if allow_policy_edit:
-        return True, "policy edits explicitly allowed"
+    if error or not merge_base: return False, error or "invalid base"
+    if allow_policy_edit: return True, "policy edits explicitly allowed"
     extra = [g for g in (charter.load_bearing if charter else []) if any(k in g for k in ("CHARTER", "policy", ".factory", "gates", "workflows"))]
     for kind, paths in entries:
         for raw_p in paths:
             norm = _norm_rel(raw_p)
-            if not any(_match_glob(g, norm) for g in (*PROTECTED_SELF_MOD_GLOBS, *extra)):
-                continue
+            if not any(_match_glob(g, norm) for g in (*PROTECTED_SELF_MOD_GLOBS, *extra)): continue
             if kind == "A" and norm == "CHARTER.md" and _git_bytes(Path(workdir), ["cat-file", "-e", f"{merge_base}:CHARTER.md"])[0] != 0:
                 continue
             return False, f"protected policy/gate edit blocked ({kind}): {norm}"

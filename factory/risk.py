@@ -52,15 +52,16 @@ def review_plan(tier: str, *, load_bearing: bool = False,
     medium -> plan review, one reviewer
     large  -> plan review, cross-family panel (>=2 reviewers)
     """
-    if charter is not None and manifest is not None:
+    ev = None
+    if charter is not None:
         from .charter import evaluate_paths
-        load_bearing = load_bearing or evaluate_paths(_coerce_charter(charter), manifest).load_bearing
+        ev = evaluate_paths(_coerce_charter(charter), manifest or [])
+        load_bearing = load_bearing or ev.load_bearing
     if load_bearing:
         return {"plan_review": True, "reviewers": 2, "gate_mode": "deep", "human_diff_review": True}
-    if tier == "small":
-        return {"plan_review": False, "reviewers": 1}
-    if tier == "medium":
-        return {"plan_review": True, "reviewers": 1}
-    if tier == "large":
-        return {"plan_review": True, "reviewers": 2}
-    raise ValueError(f"unknown risk tier: {tier!r}")
+    base = {"small": {"plan_review": False, "reviewers": 1},
+            "medium": {"plan_review": True, "reviewers": 1},
+            "large": {"plan_review": True, "reviewers": 2}}.get(tier)
+    if base is None:
+        raise ValueError(f"unknown risk tier: {tier!r}")
+    return {**base, "gate_mode": ev.gate_mode, "human_diff_review": ev.human_diff_review} if ev else base
