@@ -6,7 +6,6 @@ from pathlib import Path
 
 READONLY_ROLES = frozenset({"intake", "decomposer", "planner", "plan_reviewer", "reviewer"})
 _DROP_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"}
-
 class PlanningGuardError(ValueError): pass
 
 @dataclass
@@ -45,9 +44,8 @@ def _subrepo_digest(sub: Path) -> str:
     return "gitlink:" + _sha256(b"\0".join(sorted(os.fsencode(p.relative_to(sub).as_posix()) + b":" + _entry_digest(p).encode() for p in sub.rglob("*"))))
 
 def _scan_extras(root: Path, t_set: set[bytes], u_set: set[bytes], tracked: dict[str, str], untracked: dict[str, str]) -> None:
-    known = t_set | u_set
+    known, specials = t_set | u_set, []
     known_dirs = {f[:idx] for f in known for idx in range(len(f)) if f[idx:idx + 1] == b"/"}
-    specials: list[tuple[bytes, Path]] = []
     for cur_dir, dirs, fnames in os.walk(root, topdown=True, followlinks=False):
         cur_p = Path(cur_dir)
         rel_d = b"" if cur_p == root else os.fsencode(cur_p.relative_to(root).as_posix())
@@ -92,11 +90,9 @@ def capture_baseline(workdir: Path) -> dict:
     head = hp.stdout.strip().decode("ascii", "replace") if hp.returncode == 0 else None
     head_ref = rp.stdout.rstrip(b"\r\n").decode("utf-8", "replace") if rp.returncode == 0 else ""
     stage, vflags, files, others = _git(root, "ls-files", "--stage", "-z"), _git(root, "ls-files", "-v", "-z"), _git(root, "ls-files", "-z"), _git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    if stage.returncode != 0 or vflags.returncode != 0 or files.returncode != 0 or others.returncode != 0:
-        raise PlanningGuardError("cannot snapshot git worktree files")
+    if stage.returncode != 0 or vflags.returncode != 0 or files.returncode != 0 or others.returncode != 0: raise PlanningGuardError("cannot snapshot git worktree files")
     t_raw, u_raw = [r for r in files.stdout.split(b"\0") if r], [r for r in others.stdout.split(b"\0") if r]
-    tracked = {_key(r): _entry_digest(root / os.fsdecode(r)) for r in t_raw}
-    untracked = {_key(r): _entry_digest(root / os.fsdecode(r)) for r in u_raw}
+    tracked, untracked = {_key(r): _entry_digest(root / os.fsdecode(r)) for r in t_raw}, {_key(r): _entry_digest(root / os.fsdecode(r)) for r in u_raw}
     _scan_extras(root, set(t_raw), set(u_raw), tracked, untracked)
     return {"schema": 1, "top_level": str(root), "head": head, "head_ref": head_ref,
             "refs_sha256": _sha256(refs.stdout + b"\0" + cfg.stdout + b"\0" + ex_b),
@@ -104,22 +100,17 @@ def capture_baseline(workdir: Path) -> dict:
 
 def _validate(b: object) -> dict:
     req = ("top_level", "head_ref", "refs_sha256", "index_sha256")
-    if not isinstance(b, dict) or type(b.get("schema")) is not int or b.get("schema") != 1:
-        raise PlanningGuardError("invalid baseline schema")
-    if "head" not in b or any(not isinstance(b.get(k), str) for k in req) or not isinstance(b["head"], (str, type(None))):
-        raise PlanningGuardError("invalid baseline metadata")
+    if not isinstance(b, dict) or type(b.get("schema")) is not int or b.get("schema") != 1: raise PlanningGuardError("invalid baseline schema")
+    if "head" not in b or any(not isinstance(b.get(k), str) for k in req) or not isinstance(b["head"], (str, type(None))): raise PlanningGuardError("invalid baseline metadata")
     for k in ("tracked", "untracked"):
-        if not isinstance(v := b.get(k), dict) or not all(isinstance(a, str) and isinstance(z, str) for a, z in v.items()):
-            raise PlanningGuardError(f"invalid baseline {k} map")
+        if not isinstance(v := b.get(k), dict) or not all(isinstance(a, str) and isinstance(z, str) for a, z in v.items()): raise PlanningGuardError(f"invalid baseline {k} map")
     return b
 
 def save_baseline(baseline: dict, path: Path) -> Path:
-    _validate(baseline)
-    p = Path(path)
-    if p.is_symlink() or (p.exists() and not stat.S_ISREG(p.lstat().st_mode)): raise PlanningGuardError(f"baseline path must be a regular file: {p}")
+    _validate(baseline); p = Path(path)
+    if any(a.is_symlink() for a in (p, *p.parents)) or (p.exists() and not stat.S_ISREG(p.lstat().st_mode)): raise PlanningGuardError(f"baseline path must be a regular file: {p}")
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(baseline, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
-    return p
+    p.write_text(json.dumps(baseline, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8"); return p
 
 def load_baseline(path: Path) -> dict:
     p = Path(path)
@@ -135,26 +126,21 @@ def load_baseline(path: Path) -> dict:
     try:
         if any(a.is_symlink() for a in (p, *p.parents)): raise PlanningGuardError(f"baseline is not a regular file: {p}")
         fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise PlanningGuardError(f"baseline is not a regular file: {p}")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            raw_txt = fh.read()
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode): raise PlanningGuardError(f"baseline is not a regular file: {p}")
+        except BaseException: os.close(fd); raise
+        with os.fdopen(fd, "r", encoding="utf-8") as fh: raw_txt = fh.read()
         nc = lambda s: (_ for _ in ()).throw(PlanningGuardError(f"invalid JSON constant: {s}"))
         return _validate(json.loads(raw_txt, object_pairs_hook=no_dup, parse_float=fin, parse_constant=nc))
     except PlanningGuardError: raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc: raise PlanningGuardError(f"corrupt baseline JSON: {exc}") from exc
 
 def verify_unchanged(workdir: Path, baseline: dict) -> GuardResult:
-    _validate(baseline)
-    cur = capture_baseline(workdir)
+    _validate(baseline); cur = capture_baseline(workdir)
     if cur["top_level"] != baseline["top_level"]: raise PlanningGuardError("baseline repository mismatch")
-    v = [msg for cond, msg in (
-        (cur["head"] != baseline["head"], f"HEAD changed: {baseline['head']} -> {cur['head']}"),
-        (cur["head_ref"] != baseline["head_ref"], f"HEAD ref changed: {baseline['head_ref']} -> {cur['head_ref']}"),
-        (cur["refs_sha256"] != baseline["refs_sha256"], "git refs changed"),
-        (cur["index_sha256"] != baseline["index_sha256"], "git index changed"),
-    ) if cond]
+    v = [m for c, m in ((cur["head"] != baseline["head"], f"HEAD changed: {baseline['head']} -> {cur['head']}"),
+         (cur["head_ref"] != baseline["head_ref"], f"HEAD ref changed: {baseline['head_ref']} -> {cur['head_ref']}"),
+         (cur["refs_sha256"] != baseline["refs_sha256"], "git refs changed"), (cur["index_sha256"] != baseline["index_sha256"], "git index changed")) if c]
     for label, add_verb, k in (("tracked", "added", "tracked"), ("untracked", "created", "untracked")):
         old, new = baseline[k], cur[k]
         for x in sorted(set(old) | set(new)):

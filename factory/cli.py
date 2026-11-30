@@ -6,6 +6,7 @@ Read path is fail-closed: a missing ledger is an error, never empty BACKLOG.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -116,22 +117,28 @@ def cmd_metrics(args) -> int:
 def _write_nofollow(path: Path, data: bytes) -> None:
     if any(p.is_symlink() for p in (path, *path.parents)): raise OSError(f"refusing symlinked artifact path: {path}")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o644)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd); raise OSError(f"artifact is not a regular file: {path}")
-    os.set_blocking(fd, True); os.ftruncate(fd, 0)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError(f"artifact is not a regular file: {path}")
+        os.set_blocking(fd, True); os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd); raise
     with os.fdopen(fd, "wb") as fh: fh.write(data)
 
+@contextlib.contextmanager
+def _pin_ledger(led_path: Path):
+    fd = os.open(led_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try: yield fd, os.fstat(fd)
+    finally: os.close(fd)
+
 def _append_pinned(led_fd: int, led_path: Path, pre_st: os.stat_result, **kw) -> bool:
+    proc_led = Path(f"/proc/self/fd/{led_fd}")
     try:
-        proc_led = Path(f"/proc/self/fd/{led_fd}")
-        try:
-            cur_st = led_path.lstat()
-            ok = not any(p.is_symlink() for p in (led_path, *led_path.parents)) and (cur_st.st_dev, cur_st.st_ino) == (pre_st.st_dev, pre_st.st_ino)
-        except OSError: ok = False
-        if not ok: kw.setdefault("detail", {})["ledger_tampered"], kw["outcome"] = True, "fail"
-        if ok or proc_led.exists(): Ledger(proc_led if proc_led.exists() else led_path).append("dispatch_completed", **kw)
-        return ok
-    finally: os.close(led_fd)
+        cur_st = led_path.lstat()
+        ok = not any(p.is_symlink() for p in (led_path, *led_path.parents)) and (cur_st.st_dev, cur_st.st_ino) == (pre_st.st_dev, pre_st.st_ino)
+    except OSError: ok = False
+    if not ok: kw.setdefault("detail", {})["ledger_tampered"], kw["outcome"] = True, "fail"
+    if ok or proc_led.exists(): Ledger(proc_led if proc_led.exists() else led_path).append("dispatch_completed", **kw)
+    return ok
 
 def _check_readonly(baseline: dict | None, baseline_path: Path | None, workdir: Path, detail: dict) -> list[str]:
     if baseline is None or baseline_path is None: return []
@@ -285,19 +292,14 @@ def cmd_dispatch(args) -> int:
             print(f"warning: {w}", file=sys.stderr)
     baseline = None
     if args.role in READONLY_ROLES and not args.dry_run:
-        try:
-            baseline = capture_baseline(Path(args.workdir))
-        except PlanningGuardError as exc:
-            print(f"REFUSED: {exc}", file=sys.stderr)
-            return 2
+        try: baseline = capture_baseline(Path(args.workdir))
+        except PlanningGuardError as exc: print(f"REFUSED: {exc}", file=sys.stderr); return 2
     raw_led = Path(args.ledger)
     if any(p.is_symlink() for p in (raw_led, *raw_led.parents)):
-        print("REFUSED: symlinked ledger path", file=sys.stderr)
-        return 2
+        print("REFUSED: symlinked ledger path", file=sys.stderr); return 2
     led_path = raw_led.resolve()
     if led_path.exists() and not stat.S_ISREG(led_path.lstat().st_mode):
-        print("REFUSED: ledger path is not a regular file", file=sys.stderr)
-        return 2
+        print("REFUSED: ledger path is not a regular file", file=sys.stderr); return 2
     led = Ledger(led_path)
     pkg = seal(story=args.story, role=args.role, model=route.model,
                instruction=args.instruction, inputs=inputs,
@@ -312,14 +314,10 @@ def cmd_dispatch(args) -> int:
     if baseline is not None:
         top_root = Path(baseline["top_level"])
         if dispatch_dir.is_relative_to(top_root) or led_path.is_relative_to(top_root):
-            print("REFUSED: --dispatch-dir and --ledger cannot reside inside read-only workdir", file=sys.stderr)
-            return 2
+            print("REFUSED: --dispatch-dir and --ledger cannot reside inside read-only workdir", file=sys.stderr); return 2
         baseline_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.readonly-baseline.json"
-        try:
-            save_baseline(baseline, baseline_path)
-        except PlanningGuardError as exc:
-            print(f"REFUSED: {exc}", file=sys.stderr)
-            return 2
+        try: save_baseline(baseline, baseline_path)
+        except PlanningGuardError as exc: print(f"REFUSED: {exc}", file=sys.stderr); return 2
     path = pkg.write(dispatch_dir, seq)
     led.append("dispatch_sealed", story=args.story, role=args.role,
                repo=args.repo, sha=args.sha, model=route.model,
@@ -333,49 +331,35 @@ def cmd_dispatch(args) -> int:
     led.append("dispatch_started", story=args.story, role=args.role,
                model=route.model, detail={"package": str(path),
                                           "provider": route.provider, "model": route.model})
-    led_fd = os.open(led_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    pre_st = os.fstat(led_fd)
-    try:
-        res = hermes.run(path, model=route.model, workdir=Path(args.workdir),
-                         usage_path=usage_path, toolsets=args.toolsets,
-                         provider=route.provider, timeout_s=args.timeout)
-        if not isinstance(res.usage, dict):
-            raise hermes.AdapterError("usage metadata must be a JSON object")
-        _ = res.model, res.tokens, res.cost_usd
-    except (OSError, UnicodeDecodeError, TypeError, ValueError, AttributeError, hermes.AdapterError) as exc:
-        err_d = {"error": str(exc), "provider": route.provider, "model": route.model}
-        _check_readonly(baseline, baseline_path, Path(args.workdir), err_d)
-        _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role, model=route.model, outcome="fail", detail=err_d)
-        print(f"REFUSED: {exc}", file=sys.stderr)
-        return 2
-    out_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.output.txt"
-    patch_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.diff.patch"
-    detail = {"exit": res.exit_code, "usage": str(usage_path), "output": str(out_path),
-              "provider": route.provider, "model": res.model or route.model}
-    violations = _check_readonly(baseline, baseline_path, Path(args.workdir), detail)
-    try:
-        _write_nofollow(out_path, (res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else "")).encode("utf-8"))
-    except OSError as exc:
-        detail["output_error"] = str(exc)
-    try:
-        detail["diff_patch_bytes"] = len(_capture_diff_patch(Path(args.workdir), args.sha, patch_path))
-        detail["diff_patch"] = str(patch_path)
-    except Exception as exc:
-        detail["diff_patch_error"] = str(exc)
-    if baseline is not None:
-        for v in _check_readonly(baseline, baseline_path, Path(args.workdir), detail):
-            if v not in violations:
-                violations.append(v)
-        if violations:
-            detail["readonly_violation"] = violations
-            detail.pop("readonly_verified", None)
-    ok_led = _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role,
-                            model=res.model or route.model, tokens=res.tokens,
-                            cost_usd=res.cost_usd, wall_s=res.wall_s,
-                            outcome="fail" if (violations or not res.ok) else "ok", detail=detail)
-    if violations or not ok_led:
-        print("REFUSED: " + "; ".join(violations or ["ledger destination tampered"]), file=sys.stderr)
-        return 2
+    with _pin_ledger(led_path) as (led_fd, pre_st):
+        try:
+            res = hermes.run(path, model=route.model, workdir=Path(args.workdir), usage_path=usage_path,
+                             toolsets=args.toolsets, provider=route.provider, timeout_s=args.timeout)
+            if not isinstance(res.usage, dict): raise hermes.AdapterError("usage metadata must be a JSON object")
+            _ = res.model, res.tokens, res.cost_usd
+        except (OSError, UnicodeDecodeError, TypeError, ValueError, AttributeError, hermes.AdapterError) as exc:
+            err_d = {"error": str(exc), "provider": route.provider, "model": route.model}
+            _check_readonly(baseline, baseline_path, Path(args.workdir), err_d)
+            _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role, model=route.model, outcome="fail", detail=err_d)
+            print(f"REFUSED: {exc}", file=sys.stderr); return 2
+        out_path, patch_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.output.txt", dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.diff.patch"
+        detail = {"exit": res.exit_code, "usage": str(usage_path), "output": str(out_path), "provider": route.provider, "model": res.model or route.model}
+        violations = _check_readonly(baseline, baseline_path, Path(args.workdir), detail)
+        try: _write_nofollow(out_path, (res.stdout + ("\n--- STDERR ---\n" + res.stderr if res.stderr else "")).encode("utf-8"))
+        except OSError as exc: detail["output_error"] = str(exc)
+        try:
+            detail["diff_patch_bytes"] = len(_capture_diff_patch(Path(args.workdir), args.sha, patch_path))
+            detail["diff_patch"] = str(patch_path)
+        except Exception as exc: detail["diff_patch_error"] = str(exc)
+        if baseline is not None:
+            for v in _check_readonly(baseline, baseline_path, Path(args.workdir), detail):
+                if v not in violations: violations.append(v)
+            if violations: detail["readonly_violation"] = violations; detail.pop("readonly_verified", None)
+        ok_led = _append_pinned(led_fd, led_path, pre_st, story=args.story, role=args.role, model=res.model or route.model,
+                                tokens=res.tokens, cost_usd=res.cost_usd, wall_s=res.wall_s,
+                                outcome="fail" if (violations or not res.ok) else "ok", detail=detail)
+        if violations or not ok_led:
+            print("REFUSED: " + "; ".join(violations or ["ledger destination tampered"]), file=sys.stderr); return 2
     print(f"exit={res.exit_code} wall={res.wall_s:.1f}s "
           f"tokens={res.tokens} model={res.model}")
     if not res.ok:
