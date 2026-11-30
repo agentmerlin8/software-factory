@@ -18,9 +18,22 @@ MEDIUM_FILE_COUNT = 4     # >4 files = medium
 MEDIUM_AC_COUNT = 4       # >4 ACs = medium
 
 
+def _coerce_charter(charter):
+    from .charter import Charter, CharterError, parse_charter_dict
+    if isinstance(charter, Charter):
+        return charter
+    if isinstance(charter, dict):
+        return parse_charter_dict(charter)
+    raise CharterError("invalid charter object")
+
+
 def classify_risk(*, manifest: list[str], ac_count: int,
-                  structural_signals: int) -> str:
+                  structural_signals: int, charter=None) -> str:
     """Return 'small' | 'medium' | 'large'."""
+    if charter is not None:
+        from .charter import evaluate_paths
+        if evaluate_paths(_coerce_charter(charter), manifest).load_bearing:
+            return "large"
     if structural_signals >= 2:
         return "large"  # stacked story — split before dispatch
     files = len(manifest)
@@ -31,13 +44,19 @@ def classify_risk(*, manifest: list[str], ac_count: int,
     return "small"
 
 
-def review_plan(tier: str) -> dict:
+def review_plan(tier: str, *, load_bearing: bool = False,
+                charter=None, manifest: list[str] | None = None) -> dict:
     """The review configuration for a risk tier.
 
     small  -> skip plan review, one reviewer (cross-family still applies)
     medium -> plan review, one reviewer
     large  -> plan review, cross-family panel (>=2 reviewers)
     """
+    if charter is not None and manifest is not None:
+        from .charter import evaluate_paths
+        load_bearing = load_bearing or evaluate_paths(_coerce_charter(charter), manifest).load_bearing
+    if load_bearing:
+        return {"plan_review": True, "reviewers": 2, "gate_mode": "deep", "human_diff_review": True}
     if tier == "small":
         return {"plan_review": False, "reviewers": 1}
     if tier == "medium":
