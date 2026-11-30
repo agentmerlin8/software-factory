@@ -245,11 +245,23 @@ def test_copilot_round1_security_and_governance_edges(tmp_path):
     assert r_ok.passed, r_ok.failures
     assert cli_main(["gate", "--workdir", str(repo), "--base", "HEAD~1", "--manifest", "factory/controller.py,tests/test_ctrl.py", "--allow-policy-edit", "--pending-reviews", "4"]) == 1
 
-    # 3e. Policy/mutation/pr_size modules protected from unapproved self-modification + NUL cmd arg rejected + non-load-bearing oss human_diff_review preserved
+    # 3e. Control-plane CLI/policy/mutation modules protected + lint_cmd pass/fail + NUL arg + oss human_diff_review
     subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=repo, check=True)
-    (repo / "factory" / "mutation.py").write_text("M = 1\n", encoding="utf-8")
-    _git_commit(repo, "touch mutation")
+    (repo / "factory" / "cli.py").write_text("C = 1\n", encoding="utf-8")
+    _git_commit(repo, "touch cli")
     assert check_self_modification(repo, "HEAD~1")[0] is False
+
+    # Lint gate success (verifies cwd == repo) & failure blocking review
+    lint_ok_ch = _dict(GATES={"build_cmd": None, "test_cmd": [sys.executable, "-m", "pytest", "-q"],
+                              "lint_cmd": [sys.executable, "-c", "from pathlib import Path; assert Path('CHARTER.md').is_file()"]})
+    r_lint_ok = gates.pre_review(repo, base="HEAD~1", manifest=["factory/cli.py"], charter=lint_ok_ch, allow_policy_edit=True, pending_review_count=0)
+    assert r_lint_ok.passed and r_lint_ok.checks.get("lint") is True
+
+    lint_bad_ch = _dict(GATES={"build_cmd": None, "test_cmd": [sys.executable, "-m", "pytest", "-q"],
+                               "lint_cmd": [sys.executable, "-c", "import sys; sys.stderr.write('lint boom\\n'); raise SystemExit(1)"]})
+    r_lint_bad = gates.pre_review(repo, base="HEAD~1", manifest=["factory/cli.py"], charter=lint_bad_ch, allow_policy_edit=True, pending_review_count=0)
+    assert not r_lint_bad.passed and r_lint_bad.checks.get("lint") is False and "lint boom" in r_lint_bad.named_failures()
+
     with pytest.raises(CharterError):
         parse_charter_dict(_dict(GATES={"build_cmd": None, "test_cmd": ["pytest", "bad\x00arg"], "lint_cmd": None}))
     oss_plan = risk.review_plan("small", charter=parse_charter_dict(_dict(TIER="oss")), manifest=["src/app.py"])

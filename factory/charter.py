@@ -27,10 +27,8 @@ _ROOT_KEYS = {"CHARTER_STATUS", "TIER", "TESTS_ARE_LOAD_BEARING", "LOAD_BEARING"
 _GATE_KEYS = {"build_cmd", "test_cmd", "lint_cmd"}
 _STOP_KEYS = {"max_changed_lines", "max_pending_reviews"}
 PROTECTED_SELF_MOD_GLOBS = (
-    "CHARTER.md", "controller-policy.json", "workspace.json", ".factory/**", ".github/workflows/**",
-    "factory/gates.py", "factory/charter.py", "factory/policy.py", "factory/mutation.py",
-    "factory/pr_size.py", "factory/risk.py", "factory/security.py", "factory/announcements.py",
-    "factory/boundaries.py", "factory/controller.py",
+    "CHARTER.md", "controller-policy.json", "workspace.json",
+    ".factory/**", ".github/workflows/**", "factory/**",
 )
 
 
