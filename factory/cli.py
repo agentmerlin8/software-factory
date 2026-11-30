@@ -19,7 +19,11 @@ from . import __version__
 from .ledger import Ledger, LedgerError
 from . import gates, inbox, metrics
 from .dispatch import seal
-from .spec import check_story
+from .spec import check_story, check_decomposition, extract_escalations
+from .spec import DecompositionError, load_decomposition
+from .planning_guard import (READONLY_ROLES, PlanningGuardError,
+                             capture_baseline, verify_unchanged,
+                             save_baseline, load_baseline)
 from .findings import FindingsLog
 from .adapters import hermes
 from .policy import PolicyError, load_policy
@@ -105,6 +109,34 @@ def cmd_metrics(args) -> int:
         print(f"wrote {args.out}")
     else:
         print(text)
+    return 0
+
+
+def _check_readonly(baseline_path: Path | None, workdir: Path, detail: dict) -> list[str]:
+    if baseline_path is None:
+        return []
+    detail["readonly_baseline"] = str(baseline_path)
+    try:
+        g = verify_unchanged(workdir, load_baseline(baseline_path))
+        v = [] if g.passed else g.violations
+    except PlanningGuardError as exc:
+        v = [str(exc)]
+    detail["readonly_violation" if v else "readonly_verified"] = v or True
+    return v
+
+
+def cmd_check_decomp(args) -> int:
+    try:
+        text = load_decomposition(Path(args.path))
+        spec = check_decomposition(text)
+        esc = extract_escalations(text) if spec.passed else []
+    except (DecompositionError, OSError, UnicodeDecodeError) as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    if not spec.passed:
+        print("REFUSED: " + spec.named_failures(), file=sys.stderr)
+        return 1
+    print(f"PASS: decomposition valid; escalation count={len(esc)}")
     return 0
 
 
@@ -234,6 +266,13 @@ def cmd_dispatch(args) -> int:
             return 2
         for w in spec.warnings:
             print(f"warning: {w}", file=sys.stderr)
+    baseline = None
+    if args.role in READONLY_ROLES and not args.dry_run:
+        try:
+            baseline = capture_baseline(Path(args.workdir))
+        except PlanningGuardError as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 2
     led = Ledger(Path(args.ledger))
     pkg = seal(story=args.story, role=args.role, model=route.model,
                instruction=args.instruction, inputs=inputs,
@@ -244,6 +283,18 @@ def cmd_dispatch(args) -> int:
     pat = re.compile(rf"^{re.escape(args.story)}-{re.escape(args.role)}-(\d+)\.")
     seq = max((int(m.group(1)) for e in dispatch_dir.iterdir() if (m := pat.match(e.name))),
               default=0) + 1 if dispatch_dir.exists() else 1
+    baseline_path = None
+    if baseline is not None:
+        top_root = Path(baseline["top_level"])
+        if dispatch_dir.is_relative_to(top_root) or Path(args.ledger).resolve().is_relative_to(top_root):
+            print("REFUSED: --dispatch-dir and --ledger cannot reside inside read-only workdir", file=sys.stderr)
+            return 2
+        baseline_path = dispatch_dir / f"{args.story}-{args.role}-{seq:02d}.readonly-baseline.json"
+        try:
+            save_baseline(baseline, baseline_path)
+        except PlanningGuardError as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 2
     path = pkg.write(dispatch_dir, seq)
     led.append("dispatch_sealed", story=args.story, role=args.role,
                repo=args.repo, sha=args.sha, model=route.model,
@@ -262,9 +313,10 @@ def cmd_dispatch(args) -> int:
                          usage_path=usage_path, toolsets=args.toolsets,
                          provider=route.provider, timeout_s=args.timeout)
     except (OSError, hermes.AdapterError) as exc:
+        err_d = {"error": str(exc), "provider": route.provider, "model": route.model}
+        _check_readonly(baseline_path, Path(args.workdir), err_d)
         led.append("dispatch_completed", story=args.story, role=args.role,
-                   model=route.model, outcome="fail",
-                   detail={"error": str(exc), "provider": route.provider, "model": route.model})
+                   model=route.model, outcome="fail", detail=err_d)
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
     # persist the dispatch transcript (reviewer verdicts live in stdout)
@@ -279,10 +331,14 @@ def cmd_dispatch(args) -> int:
         detail["diff_patch"] = str(patch_path)
     except Exception as exc:
         detail["diff_patch_error"] = str(exc)
+    violations = _check_readonly(baseline_path, Path(args.workdir), detail)
     led.append("dispatch_completed", story=args.story, role=args.role,
                model=res.model or route.model, tokens=res.tokens,
                cost_usd=res.cost_usd, wall_s=res.wall_s,
-               outcome="ok" if res.ok else "fail", detail=detail)
+               outcome="fail" if (violations or not res.ok) else "ok", detail=detail)
+    if violations:
+        print("REFUSED: " + "; ".join(violations), file=sys.stderr)
+        return 2
     print(f"exit={res.exit_code} wall={res.wall_s:.1f}s "
           f"tokens={res.tokens} model={res.model}")
     if not res.ok:
@@ -390,6 +446,10 @@ def main(argv: list[str] | None = None) -> int:
     fl.add_argument("--min-count", type=int, default=2)
     fl.add_argument("--out", default=None)
     fl.set_defaults(fn=cmd_findings)
+
+    cd = sub.add_parser("check-decomp", help="validate a Feature DECOMPOSITION.md")
+    cd.add_argument("path")
+    cd.set_defaults(fn=cmd_check_decomp)
 
     dp = sub.add_parser("dispatch")
     dp.add_argument("--ledger", default=str(_default_ledger()))
