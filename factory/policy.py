@@ -20,6 +20,7 @@ the bot is a second opinion, not a dependency on a platform UI setting.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -130,10 +131,16 @@ def load_policy(path: Path | None = None, *, must_exist: bool = False) -> Worksp
     def reject_constant(value):
         raise PolicyError(f"invalid JSON constant: {value}")
 
+    def reject_float(raw: str) -> float:
+        val = float(raw)
+        if not math.isfinite(val):
+            raise PolicyError(f"non-finite JSON float: {raw}")
+        return val
+
     try:
         text = path.read_text(encoding="utf-8")
         data = json.loads(text, object_pairs_hook=reject_duplicates,
-                          parse_constant=reject_constant)
+                          parse_constant=reject_constant, parse_float=reject_float)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PolicyError(f"cannot load workspace policy: {exc}") from exc
     if not isinstance(data, dict):

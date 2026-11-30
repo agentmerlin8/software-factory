@@ -164,7 +164,8 @@ def _capture_diff_patch(workdir: Path, sha: str, patch_path: Path) -> bytes:
     top = Path(os.fsdecode(top_p.stdout.rstrip(b"\r\n")))
     if git(top, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").returncode != 0:
         raise ValueError(f"SHA is unreachable: {sha}")
-    flags = ("--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--binary")
+    flags = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
+             "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "--binary")
     st = git(top, "status", "--porcelain", "--untracked-files=normal")
     if st.returncode != 0:
         raise RuntimeError("git status failed")

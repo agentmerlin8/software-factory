@@ -136,6 +136,10 @@ def test_strict_policy_edges(tmp_path):
     missing = tmp_path / "missing.json"
     with pytest.raises(PolicyError):
         load_policy(missing, must_exist=True)
+    overflow = tmp_path / "overflow.json"
+    overflow.write_text('{"routing": {"coder": {"model": "m"}}, "x": 1e500}')
+    with pytest.raises(PolicyError):
+        load_policy(overflow)
 
 
 def test_diff_patch_committed_tracked_untracked_and_clean(tmp_path):
@@ -215,3 +219,30 @@ def test_diff_patch_subdir_workdir_and_untracked_symlinks_roundtrip(tmp_path):
     assert (clone / "src" / "new.txt").read_text() == "added\n"
     assert (clone / "src" / "dangling_link").is_symlink() and os.readlink(clone / "src" / "dangling_link") == "/nonexistent/target"
     assert (clone / "src" / "dir_link").is_symlink() and os.readlink(clone / "src" / "dir_link") == ".."
+
+
+def test_diff_patch_disables_textconv_for_committed_and_working_tree_binaries(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / ".gitattributes").write_text("*.bin diff=conv\n")
+    subprocess.run(["git", "config", "diff.conv.textconv", "echo CONVERTED"], cwd=repo, check=True)
+    subprocess.run(["git", "add", ".gitattributes"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "gitattributes"], cwd=repo, check=True)
+    base = _git(repo, "rev-parse", "HEAD").decode().strip()
+
+    # Committed binary must remain GIT binary patch, never textconv output
+    (repo / "committed.bin").write_bytes(b"\x00raw\xff")
+    subprocess.run(["git", "add", "committed.bin"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add bin"], cwd=repo, check=True)
+    c_patch = _capture_diff_patch(repo, base, tmp_path / "c.patch")
+    assert b"GIT binary patch" in c_patch and b"CONVERTED" not in c_patch
+
+    # Working-tree binary must also remain GIT binary patch and apply cleanly
+    (repo / "wt.bin").write_bytes(b"\x00wt\xfe")
+    w_patch = _capture_diff_patch(repo, base, tmp_path / "w.patch")
+    assert b"CONVERTED" not in w_patch
+    clone = tmp_path / "clone_bin"
+    subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
+    subprocess.run(["git", "checkout", "-q", base], cwd=clone, check=True)
+    subprocess.run(["git", "apply", "--binary"], cwd=clone, input=w_patch, check=True)
+    assert (clone / "committed.bin").read_bytes() == b"\x00raw\xff"
+    assert (clone / "wt.bin").read_bytes() == b"\x00wt\xfe"
