@@ -121,38 +121,88 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
                skip_build: bool = False,
                build_cmd: list[str] | None = None,
                test_cmd: list[str] | None = None,
-               allow_existing_test_edits: bool = False) -> GateResult:
+               allow_existing_test_edits: bool = False,
+               charter=None, allow_policy_edit: bool = False,
+               pending_review_count: int | None = None) -> GateResult:
     """Run all gates; return a named result. Fail-closed: any failure blocks."""
     workdir = Path(workdir)
     checks: dict[str, bool] = {}
     failures: list[str] = []
+    charter_path = workdir / "CHARTER.md"
+    ws_path = workdir / "workspace.json"
+    if charter is not None:
+        from .charter import Charter, CharterError, parse_charter_dict
+        if isinstance(charter, dict):
+            try:
+                charter = parse_charter_dict(charter)
+            except CharterError as exc:
+                return GateResult(False, {"charter": False}, [f"charter: {exc}"])
+        elif not isinstance(charter, Charter):
+            return GateResult(False, {"charter": False}, ["charter: invalid charter object"])
+    else:
+        from .charter import CharterError, had_baseline_charter, load_charter, load_workspace_charter
+        try:
+            md_ch = load_charter(charter_path) if (charter_path.exists() or charter_path.is_symlink()) else None
+            ws_ch = load_workspace_charter(ws_path)
+            if md_ch is not None and ws_ch is not None and md_ch != ws_ch:
+                return GateResult(False, {"charter": False}, ["charter: conflicting CHARTER.md and workspace.json charter"])
+            charter = md_ch or ws_ch
+        except CharterError as exc:
+            return GateResult(False, {"charter": False}, [f"charter: {exc}"])
+        if charter is None and had_baseline_charter(workdir, base):
+            if not allow_policy_edit:
+                return GateResult(False, {"charter": False, "self_modification": False},
+                                  ["self_modification: unapproved removal of repository charter"])
+            checks["self_modification"] = True
+
+    eff_build_cmd, eff_test_cmd = build_cmd, test_cmd
+    if charter is not None:
+        from .charter import check_self_modification
+        checks["charter"] = True
+        sm_ok, sm_detail = check_self_modification(workdir, base, charter, allow_policy_edit=allow_policy_edit)
+        checks["self_modification"] = sm_ok
+        if not sm_ok:
+            return GateResult(False, checks, [f"self_modification: {sm_detail}"])
+        if eff_build_cmd is None and charter.gates.build_cmd is not None:
+            eff_build_cmd = charter.gates.build_cmd
+        if eff_test_cmd is None and charter.gates.test_cmd is not None:
+            eff_test_cmd = charter.gates.test_cmd
 
     if not skip_build:
-        if build_cmd is None:
-            ok, detail = check_build(workdir)
-        else:
-            ok, detail = check_build(workdir, build_cmd)
-        checks["build"] = ok
-        if not ok:
-            failures.append(f"build: {detail[-300:]}")
+        run_build = not (charter is not None and eff_build_cmd is None and not (workdir / "package.json").exists())
+        if run_build:
+            ok, detail = check_build(workdir) if eff_build_cmd is None else check_build(workdir, eff_build_cmd)
+            checks["build"] = ok
+            if not ok:
+                failures.append(f"build: {detail[-300:]}")
 
-    if test_cmd is None:
-        ok, detail = check_tests(workdir, test_filter)
-    else:
-        ok, detail = check_tests(workdir, test_filter, test_cmd)
+    if charter is not None and charter.gates.lint_cmd is not None:
+        code, detail = _run(charter.gates.lint_cmd, workdir)
+        checks["lint"] = code == 0
+        if code != 0:
+            failures.append(f"lint: {detail[-300:]}")
+
+    ok, detail = check_tests(workdir, test_filter) if eff_test_cmd is None else check_tests(workdir, test_filter, eff_test_cmd)
     checks["tests"] = ok
     if not ok:
         failures.append(f"tests: {detail[-300:]}")
 
-    u_ok, u_detail = check_untouched_tests(
-        workdir, base, allow_existing_test_edits=allow_existing_test_edits)
-    pres = prove_new_tests(workdir, base, test_cmd=test_cmd)
+    u_allow = allow_existing_test_edits
+    if charter is not None:
+        from .charter import evaluate_paths
+        from .mutation import _diff_entries
+        _, d_entries, d_err = _diff_entries(workdir, base)
+        touched = list(manifest) + [p for _, ps in d_entries for p in ps]
+        evaluation = evaluate_paths(charter, touched)
+        u_allow = False if d_err else (True if allow_existing_test_edits else (not evaluation.load_bearing and not charter.tests_are_load_bearing))
+    u_ok, u_detail = check_untouched_tests(workdir, base, allow_existing_test_edits=u_allow)
+    pres = prove_new_tests(workdir, base, test_cmd=eff_test_cmd)
 
     # Preserves legacy 9-key dict in tests/test_gates.py when no tests/cmds are
     # configured and both checks pass; any failure always exposes and blocks.
     from .pr_size import DiffStat
-    expose_extra = (not u_ok or not pres.ok or test_cmd is not None
-                    or build_cmd is not None or allow_existing_test_edits
+    expose_extra = (not u_ok or not pres.ok or eff_test_cmd is not None
+                    or eff_build_cmd is not None or allow_existing_test_edits or charter is not None
                     or any(DiffStat(m, 0, 0).is_test for m in manifest))
     if expose_extra:
         checks["untouched_tests"] = u_ok
@@ -180,7 +230,13 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
     if not sres.passed:
         failures.append(f"pr_size: {sres.named_failures()}")
 
-    # Round-5 class: successful mutations must be announced, not just errors.
+    if charter is not None:
+        from .charter import check_backpressure
+        bp = check_backpressure(charter, pending_review_count, sres.product + sres.visual)
+        checks["backpressure"] = bp.passed
+        if not bp.passed:
+            failures.append("backpressure: " + "; ".join(bp.failures))
+
     from .announcements import check_tree as check_announcements
     ares = check_announcements(Path(workdir))
     checks["announcements"] = ares.passed
@@ -197,7 +253,7 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
     # TOD-2 round-1 class: a changed test must FAIL when a boundary guard is
     # deleted (self-certifying tests pass on the defect). Discovery-driven.
     from .mutation import boundary_mutants
-    mres = boundary_mutants(Path(workdir), base, test_cmd=test_cmd)
+    mres = boundary_mutants(Path(workdir), base, test_cmd=eff_test_cmd)
     checks["boundary_mutants"] = mres.ok
     if not mres.ok:
         failures.append(f"boundary_mutants: {mres.verdict}: {mres.detail}")

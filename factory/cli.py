@@ -73,7 +73,9 @@ def cmd_doctor(args) -> int:
 def cmd_gate(args) -> int:
     res = gates.pre_review(Path(args.workdir), base=args.base,
                            manifest=args.manifest.split(","),
-                           test_filter=args.test_filter)
+                           test_filter=args.test_filter,
+                           allow_policy_edit=args.allow_policy_edit,
+                           pending_review_count=args.pending_reviews)
     print(json.dumps({"passed": res.passed, "checks": res.checks,
                       "failures": res.failures}, indent=2))
     return 0 if res.passed else 1
@@ -264,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     g = sub.add_parser("gate")
     g.add_argument("--workdir", required=True); g.add_argument("--base", default="origin/main")
     g.add_argument("--manifest", required=True); g.add_argument("--test-filter", default=None)
+    g.add_argument("--pending-reviews", type=int, default=None)
+    g.add_argument("--allow-policy-edit", action="store_true")
     g.set_defaults(fn=cmd_gate)
 
     i = sub.add_parser("inbox")
