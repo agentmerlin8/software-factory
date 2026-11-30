@@ -28,9 +28,12 @@ a deletion mutant and require the suite to kill it.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -49,14 +52,17 @@ class MutationResult:
         return self.verdict == "verified"
 
 
-def _run(cmd: list[str], workdir: Path, timeout_s: int = 600) -> tuple[int, str]:
+def _run(cmd: list[str], workdir: Path, timeout_s: int = 600,
+         env: dict[str, str] | None = None) -> tuple[int, str]:
+    if not cmd:
+        return 127, "empty command"
     try:
         p = subprocess.run(cmd, cwd=str(workdir), capture_output=True,
-                           text=True, timeout=timeout_s)
+                           text=True, timeout=timeout_s, env=env)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired:
         return 124, "timeout"
-    except FileNotFoundError as exc:
+    except OSError as exc:
         return 127, str(exc)
 
 
@@ -404,27 +410,43 @@ def verify_regression(workdir: Path, *, mutate: Callable[[], None],
         f"check the suite baseline first")
 
 
+_DOC_OR_CFG = re.compile(
+    r"(\.(md|rst|txt|adoc|json|ya?ml|toml|ini|cfg|conf|lock|env|gitignore|"
+    r"dockerignore|editorconfig|csv|svg|png|jpg|jpeg|gif|ico)$|"
+    r"(^|/)(LICENSE|README|CHANGELOG|OWNERS|CODEOWNERS)(\.[^/]*)?$)", re.I)
+_RUNNABLE_TEST = re.compile(
+    r"(\.(test|spec)\.[cm]?[jt]sx?$|(^|/)__tests__/.*\.[cm]?[jt]sx?$|"
+    r"(^|/)test_[^/]*\.py$|_test\.py$)", re.I)
+_HEAVY_IGNORED = (".venv/", "venv/", "node_modules/", ".git/")
+
+
+def _git_bytes(workdir: Path, args: list[str], stdin: bytes | None = None) -> tuple[int, bytes, bytes]:
+    try:
+        p = subprocess.run(["git", *args], cwd=str(workdir), input=stdin, capture_output=True)
+        return p.returncode, p.stdout, p.stderr
+    except OSError as exc:
+        return 127, b"", str(exc).encode(errors="replace")
+
+
 def _diff_entries(workdir: Path, base: str) -> tuple[str | None, list[tuple[str, list[str]]], str | None]:
     if not base or base.startswith("-"):
         return None, [], "misconfigured: invalid base ref"
-    inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"],
-                            cwd=str(workdir), capture_output=True)
-    if inside.returncode != 0 or inside.stdout.strip() != b"true":
-        return None, [], "misconfigured: workdir is not inside a git work tree"
-    st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
-                        cwd=str(workdir), capture_output=True)
-    if st.returncode != 0 or st.stdout.strip():
+    rc, out, err = _git_bytes(workdir, ["rev-parse", "--is-inside-work-tree"])
+    if rc != 0 or out.strip() != b"true":
+        detail = err.decode(errors="replace").strip() or "workdir is not inside a git work tree"
+        return None, [], f"misconfigured: {detail}"
+    rc, st_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+    if rc != 0 or st_out.strip():
         return None, [], "misconfigured: working tree is not clean"
-    mb = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=str(workdir), capture_output=True)
-    merge_base = mb.stdout.strip().decode(errors="replace") if mb.returncode == 0 else ""
+    rc, mb_out, _ = _git_bytes(workdir, ["merge-base", base, "HEAD"])
+    merge_base = mb_out.strip().decode(errors="replace") if rc == 0 else ""
     if not merge_base:
         return None, [], f"misconfigured: merge-base failed for {base}"
-    p = subprocess.run(["git", "diff", "--name-status", "-z", "--find-renames", merge_base, "HEAD"],
-                       cwd=str(workdir), capture_output=True)
-    if p.returncode != 0:
+    rc, d_out, _ = _git_bytes(workdir, ["diff", "--name-status", "-z", "--find-renames", merge_base, "HEAD"])
+    if rc != 0:
         return None, [], "misconfigured: git diff failed"
     entries: list[tuple[str, list[str]]] = []
-    toks, i = p.stdout.split(b"\0"), 0
+    toks, i = d_out.split(b"\0"), 0
     while i < len(toks) and toks[i]:
         kind = toks[i].decode(errors="replace")[:1]
         n_paths = 2 if kind in ("R", "C") else 1
@@ -435,12 +457,59 @@ def _diff_entries(workdir: Path, base: str) -> tuple[str | None, list[tuple[str,
     return merge_base, entries, None
 
 
-def _restore_head(workdir: Path) -> None:
-    subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=str(workdir), capture_output=True)
-    subprocess.run(["git", "clean", "-fd"], cwd=str(workdir), capture_output=True)
-    for cache in workdir.rglob("__pycache__"):
-        if cache.is_dir():
-            shutil.rmtree(cache, ignore_errors=True)
+def _ignored_snapshot(workdir: Path) -> dict[str, bytes | None]:
+    rc, out, _ = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+    if rc != 0:
+        return {}
+    snap: dict[str, bytes | None] = {}
+    for raw in out.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode(errors="replace")
+        if rel.startswith(_HEAVY_IGNORED):
+            continue
+        fp = workdir / rel
+        try:
+            snap[rel] = fp.read_bytes() if fp.is_file() and fp.stat().st_size <= 2_000_000 else None
+        except OSError:
+            snap[rel] = None
+    return snap
+
+
+def _restore_tree(workdir: Path, ignored_snap: dict[str, bytes | None],
+                  patch_bytes: bytes | None = None) -> str | None:
+    ap_rc = _git_bytes(workdir, ["apply", "--binary"], stdin=patch_bytes)[0] if patch_bytes else 1
+    st_rc, st_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+    if ap_rc != 0 or st_rc != 0 or st_out.strip():
+        r_rc, _, r_err = _git_bytes(workdir, ["reset", "--hard", "HEAD"])
+        c_rc, _, c_err = _git_bytes(workdir, ["clean", "-fd"])
+        v_rc, v_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+        if r_rc != 0 or c_rc != 0 or v_rc != 0 or v_out.strip():
+            msg = (r_err or c_err).decode(errors="replace").strip() or "dirty status remained"
+            return f"working tree restoration failed: {msg[-200:]}"
+    rc, cur_out, _ = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+    if rc == 0:
+        cur = {r.decode(errors="replace") for r in cur_out.split(b"\0") if r and not r.decode(errors="replace").startswith(_HEAVY_IGNORED)}
+        for added_rel in sorted(cur - set(ignored_snap), reverse=True):
+            fp = workdir / added_rel
+            try:
+                fp.unlink(missing_ok=True)
+                par = fp.parent
+                while par != workdir and par.exists() and not any(par.iterdir()):
+                    par.rmdir()
+                    par = par.parent
+            except OSError:
+                return f"working tree restoration failed: could not remove {added_rel}"
+    for rel, content in ignored_snap.items():
+        if content is not None:
+            fp = workdir / rel
+            try:
+                if not fp.exists() or fp.read_bytes() != content:
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_bytes(content)
+            except OSError:
+                return f"working tree restoration failed: could not restore {rel}"
+    return None
 
 
 def check_untouched_tests(workdir: Path, base: str,
@@ -465,54 +534,61 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
     if error or not merge_base:
         return MutationResult("misconfigured", False, False, error or "invalid base")
     from .pr_size import DiffStat
-    test_files: list[str] = []
+    runnable_tests: list[str] = []
     non_test_paths: list[str] = []
     for kind, paths in entries:
         for path in paths:
             if not DiffStat(path, 0, 0).is_test and path not in non_test_paths:
                 non_test_paths.append(path)
-        if kind in ("A", "M", "C", "R", "T") and DiffStat(paths[-1], 0, 0).is_test and (workdir / paths[-1]).exists():
-            if paths[-1] not in test_files:
-                test_files.append(paths[-1])
-    if not non_test_paths or not test_files:
-        return MutationResult("verified", False, True, "no paired non-test and test changes; proof skipped")
-    patch = subprocess.run(["git", "diff", "--binary", merge_base, "HEAD", "--", *non_test_paths],
-                           cwd=str(workdir), capture_output=True)
-    if patch.returncode != 0 or not patch.stdout:
+        if (kind in ("A", "M", "C", "R", "T") and DiffStat(paths[-1], 0, 0).is_test
+                and _RUNNABLE_TEST.search(paths[-1]) and (workdir / paths[-1]).exists()):
+            if paths[-1] not in runnable_tests:
+                runnable_tests.append(paths[-1])
+    code_paths = [p for p in non_test_paths if not _DOC_OR_CFG.search(p)]
+    if not code_paths or not runnable_tests:
+        return MutationResult("verified", False, True, "no paired code and runnable test changes; proof skipped")
+    p_rc, patch_bytes, _ = _git_bytes(workdir, ["diff", "--binary", merge_base, "HEAD", "--", *non_test_paths])
+    if p_rc != 0 or not patch_bytes:
         return MutationResult("misconfigured", False, False, "failed to build non-test diff")
     base_cmd = list(test_cmd) if test_cmd is not None else ["npx", "vitest", "run"]
-    run_cmd = base_cmd if any(tf in base_cmd for tf in test_files) else [*base_cmd, *test_files]
-    reverted = False
-    try:
-        ap = subprocess.run(["git", "apply", "-R", "--binary"], input=patch.stdout,
-                            cwd=str(workdir), capture_output=True)
-        if ap.returncode != 0:
-            return MutationResult("misconfigured", False, False, "reverse patch failed")
-        reverted = True
-        m_code, m_out = _run(run_cmd, workdir, timeout_s)
-    finally:
-        if reverted:
-            rp = subprocess.run(["git", "apply", "--binary"], input=patch.stdout,
-                                cwd=str(workdir), capture_output=True)
-            st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
-                                cwd=str(workdir), capture_output=True)
-            if rp.returncode != 0 or st.stdout.strip():
-                _restore_head(workdir)
-            else:
-                for cache in workdir.rglob("__pycache__"):
-                    if cache.is_dir():
-                        shutil.rmtree(cache, ignore_errors=True)
-    if m_code == 124:
-        return MutationResult("inconclusive", False, False, f"timeout after {timeout_s}s")
-    if m_code == 127:
-        return MutationResult("misconfigured", False, False, m_out[-200:])
-    try:
-        f_code, _ = _run(run_cmd, workdir, timeout_s)
-    finally:
-        st2 = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
-                             cwd=str(workdir), capture_output=True)
-        if st2.stdout.strip():
-            _restore_head(workdir)
+    run_cmd = [*base_cmd, *[tf for tf in runnable_tests if tf not in base_cmd]]
+    ignored_snap = _ignored_snapshot(workdir)
+    with tempfile.TemporaryDirectory() as cache_td:
+        p_cache = shlex.quote(str(Path(cache_td) / "pytest"))
+        iso_env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": str(Path(cache_td) / "pyc"),
+            "PYTEST_ADDOPTS": f"{os.environ.get('PYTEST_ADDOPTS', '')} -o cache_dir={p_cache}".strip(),
+        }
+        reverted, restore_err = False, None
+        try:
+            ap_rc, _, _ = _git_bytes(workdir, ["apply", "-R", "--binary"], stdin=patch_bytes)
+            if ap_rc != 0:
+                return MutationResult("misconfigured", False, False, "reverse patch failed")
+            reverted = True
+            for rel in non_test_paths:
+                fp = workdir / rel
+                if fp.is_file():
+                    st = fp.stat()
+                    os.utime(fp, ns=(st.st_atime_ns, st.st_mtime_ns - 2_000_000_000))
+            m_code, m_out = _run(run_cmd, workdir, timeout_s, env=iso_env)
+        finally:
+            if reverted:
+                restore_err = _restore_tree(workdir, ignored_snap, patch_bytes)
+        if restore_err:
+            return MutationResult("inconclusive", False, False, restore_err)
+        if m_code == 124:
+            return MutationResult("inconclusive", False, False, f"timeout after {timeout_s}s")
+        if m_code == 127:
+            return MutationResult("misconfigured", False, False, m_out[-200:])
+        f_restore_err = None
+        try:
+            f_code, _ = _run(run_cmd, workdir, timeout_s, env=iso_env)
+        finally:
+            f_restore_err = _restore_tree(workdir, ignored_snap)
+        if f_restore_err:
+            return MutationResult("inconclusive", m_code != 0, False, f_restore_err)
     if f_code != 0:
         return MutationResult("inconclusive", m_code != 0, False, f"tests fail on fixed HEAD (exit={f_code})")
     if m_code == 0:

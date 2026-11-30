@@ -66,11 +66,13 @@ def test_prove_new_tests_restores_working_tree_on_failure_and_refuses_dirty_tree
     (tmp_path / "tests" / "test_impl.py").write_text("raise RuntimeError('no run')\n")
     _commit(tmp_path, "fixed")
 
+    scribble_script = (
+        "s=open('impl.py').read(); "
+        "(open('impl.py','w').write('SCRIBBLE\\n') if 'VALUE = 1' in s else None); "
+        "raise SystemExit(3 if 'VALUE = 1' in s else 0)"
+    )
     result = prove_new_tests(tmp_path, "HEAD~1",
-                             [sys.executable, "-c",
-                              "s=open('impl.py').read(); "
-                              "(open('impl.py','w').write('SCRIBBLE\\n') if 'VALUE = 1' in s else None); "
-                              "raise SystemExit(3 if 'VALUE = 1' in s else 0)"],
+                             [sys.executable, "-c", scribble_script],
                              timeout_s=5)
     assert result.verdict == "verified"
     assert (tmp_path / "impl.py").read_text() == "VALUE = 2\n"
@@ -177,15 +179,15 @@ def test_added_deleted_renamed_product_files_and_untracked_tree_restoration(tmp_
     _commit(tmp_path, "changes")
 
     # Test command scribbles on recreated old_mod.py, creates colliding new_mod.py, and drops untracked junk
-    scribble_cmd = [
-        sys.executable, "-c",
+    scribble_all = (
         "from pathlib import Path; "
         "reverted = Path('old_mod.py').exists(); "
         "(Path('old_mod.py').write_text('JUNK\\n') if reverted else None); "
         "(Path('new_mod.py').write_text('JUNK\\n') if reverted else None); "
         "Path('stray.tmp').write_text('x'); "
         "raise SystemExit(1 if reverted else 0)"
-    ]
+    )
+    scribble_cmd = [sys.executable, "-c", scribble_all]
     res = prove_new_tests(tmp_path, "HEAD~1", scribble_cmd)
     assert res.verdict == "verified"
     assert not (tmp_path / "old_mod.py").exists()
@@ -198,3 +200,79 @@ def test_added_deleted_renamed_product_files_and_untracked_tree_restoration(tmp_
     untracked_res = prove_new_tests(tmp_path, "HEAD~1", [sys.executable, "-m", "pytest", "-q"])
     assert untracked_res.verdict == "misconfigured"
     assert (tmp_path / "user_untracked.py").read_text() == "keep\n"
+
+
+def test_copilot_round1_edge_cases(tmp_path):
+    import py_compile
+
+    # 1. Missing workdir fails closed without raising FileNotFoundError (4733909696)
+    missing_dir = tmp_path / "does_not_exist"
+    u_ok, u_msg = check_untouched_tests(missing_dir, "HEAD~1")
+    assert not u_ok and "misconfigured" in u_msg
+    p_missing = prove_new_tests(missing_dir, "HEAD~1")
+    assert p_missing.verdict == "misconfigured"
+
+    # 2. Docs/config-only change alongside test skips cleanly (4733909737)
+    doc_repo = tmp_path / "doc_repo"
+    doc_repo.mkdir()
+    _init(doc_repo)
+    (doc_repo / "README.md").write_text("v1\n")
+    _commit(doc_repo, "base")
+    (doc_repo / "README.md").write_text("v2\n")
+    (doc_repo / "tests").mkdir()
+    (doc_repo / "tests" / "test_doc.py").write_text("def test_readme(): assert True\n")
+    _commit(doc_repo, "docs only")
+    doc_res = prove_new_tests(doc_repo, "HEAD~1", [sys.executable, "-m", "pytest", "-q"])
+    assert doc_res.verdict == "verified" and "skipped" in doc_res.detail
+
+    # 3. Non-runnable testdata.json + multi-test partial command + equal-size stale .pyc + ignored preservation
+    repo = tmp_path / "full_repo"
+    repo.mkdir()
+    _init(repo)
+    (repo / ".gitignore").write_text(".venv/\n.env\nbuild.log\n__pycache__/\n")
+    (repo / "impl.py").write_text("VAL = 'A'\n")
+    _commit(repo, "base")
+
+    (repo / "impl.py").write_text("VAL = 'B'\n")  # exact equal byte size to 'A'!
+    (repo / "tests").mkdir()
+    (repo / "tests" / "testdata.json").write_text('{"expected": "B"}\n')
+    (repo / "tests" / "test_a.py").write_text("def test_a(): assert True\n")
+    (repo / "tests" / "test_b.py").write_text(
+        "import json\nfrom pathlib import Path\nimport impl\n"
+        "def test_b():\n"
+        "    exp = json.loads(Path('tests/testdata.json').read_text())['expected']\n"
+        "    assert impl.VAL == exp\n"
+    )
+    _commit(repo, "feat")
+
+    # Pre-populate .venv/__pycache__, pre-existing ignored .env, AND pre-compiled fixed-HEAD .pyc!
+    venv_cache = repo / ".venv" / "pkg" / "__pycache__"
+    venv_cache.mkdir(parents=True)
+    (venv_cache / "keep.pyc").write_bytes(b"venv-bytecode")
+    (repo / ".env").write_text("SECRET=preserve\n")
+    py_compile.compile(str(repo / "impl.py"))
+
+    # Pass partial test_cmd naming ONLY test_a.py -> prove_new_tests must also append test_b.py (skipping testdata.json!)
+    script_wrap = (
+        "from pathlib import Path; import pytest, sys; "
+        "Path('.env').write_text('OVERWRITTEN\\n'); "
+        "Path('build.log').write_text('noise\\n'); "
+        "raise SystemExit(pytest.main(['-q', *sys.argv[1:]]))"
+    )
+    proved = prove_new_tests(repo, "HEAD~1", [sys.executable, "-c", script_wrap, "tests/test_a.py"])
+    assert proved.verdict == "verified", proved.detail
+    assert (venv_cache / "keep.pyc").read_bytes() == b"venv-bytecode"
+    assert (repo / ".env").read_text() == "SECRET=preserve\n"
+    assert not (repo / "build.log").exists()
+
+    # 4. Failed tree recovery (e.g. .git/index.lock blocking reset after scribble) returns inconclusive (4733909670)
+    lock_script = (
+        "from pathlib import Path; "
+        "Path('impl.py').write_text('CORRUPTED\\n'); "
+        "Path('.git/index.lock').write_text('locked'); "
+        "raise SystemExit(1)"
+    )
+    locked = prove_new_tests(repo, "HEAD~1", [sys.executable, "-c", lock_script])
+    (repo / ".git" / "index.lock").unlink(missing_ok=True)
+    assert locked.verdict == "inconclusive"
+    assert "restoration failed" in locked.detail

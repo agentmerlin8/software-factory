@@ -41,13 +41,15 @@ class GateResult:
 
 
 def _run(cmd: list[str], cwd: Path, timeout_s: int = 300) -> tuple[int, str]:
+    if not cmd:
+        return 127, "empty command"
     try:
         p = subprocess.run(cmd, cwd=str(cwd), capture_output=True,
                            text=True, timeout=timeout_s)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired:
         return 124, f"timeout after {timeout_s}s"
-    except FileNotFoundError as exc:
+    except OSError as exc:
         return 127, str(exc)
 
 
