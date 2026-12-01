@@ -53,6 +53,10 @@ def test_dispatch_dry_run_seals_and_records(tmp_path, capsys):
     rows = Ledger(led).read()
     assert [r["event"] for r in rows] == ["dispatch_sealed"]
     assert rows[0]["detail"]["sha256"]
+    package = Path(rows[0]["detail"]["package"]).read_text()
+    template = (Path(__file__).resolve().parents[1] / "process/coder.md").read_text()
+    assert template in package
+    assert "## Task instruction\n\nImplement TDD" in package
 
 
 def test_doctor_runs(capsys):

@@ -9,7 +9,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from factory.adapters.hermes import AdapterError, build_command
 from factory.adapters import hermes
-from factory.cli import main, _capture_diff_patch
+from factory.cli import main
+from factory.execution import _capture_diff_patch
 from factory.ledger import Ledger
 from factory.policy import PolicyError, WorkspacePolicy, load_policy
 
