@@ -39,6 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .git_diff import diff_entries, git_bytes
+
 
 @dataclass
 class MutationResult:
@@ -438,45 +440,8 @@ _RUNNABLE_TEST = re.compile(
 _HEAVY_IGNORED = (".venv/", "venv/", "node_modules/", ".git/")
 
 
-def _git_bytes(workdir: Path, args: list[str], stdin: bytes | None = None) -> tuple[int, bytes, bytes]:
-    try:
-        p = subprocess.run(["git", *args], cwd=str(workdir), input=stdin, capture_output=True)
-        return p.returncode, p.stdout, p.stderr
-    except OSError as exc:
-        return 127, b"", str(exc).encode(errors="replace")
-
-
-def _diff_entries(workdir: Path, base: str) -> tuple[str | None, list[tuple[str, list[str]]], str | None]:
-    if not base or base.startswith("-"):
-        return None, [], "misconfigured: invalid base ref"
-    rc, out, err = _git_bytes(workdir, ["rev-parse", "--is-inside-work-tree"])
-    if rc != 0 or out.strip() != b"true":
-        detail = err.decode(errors="replace").strip() or "workdir is not inside a git work tree"
-        return None, [], f"misconfigured: {detail}"
-    rc, st_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
-    if rc != 0 or st_out.strip():
-        return None, [], "misconfigured: working tree is not clean"
-    rc, mb_out, _ = _git_bytes(workdir, ["merge-base", base, "HEAD"])
-    merge_base = mb_out.strip().decode(errors="replace") if rc == 0 else ""
-    if not merge_base:
-        return None, [], f"misconfigured: merge-base failed for {base}"
-    rc, d_out, _ = _git_bytes(workdir, ["diff", "--name-status", "-z", "--find-renames", merge_base, "HEAD"])
-    if rc != 0:
-        return None, [], "misconfigured: git diff failed"
-    entries: list[tuple[str, list[str]]] = []
-    toks, i = d_out.split(b"\0"), 0
-    while i < len(toks) and toks[i]:
-        kind = toks[i].decode(errors="replace")[:1]
-        n_paths = 2 if kind in ("R", "C") else 1
-        if i + n_paths >= len(toks):
-            return None, [], "misconfigured: malformed git diff status"
-        entries.append((kind, [toks[i + k].decode(errors="replace") for k in range(1, n_paths + 1)]))
-        i += 1 + n_paths
-    return merge_base, entries, None
-
-
 def _ignored_snapshot(workdir: Path, snap_root: Path) -> tuple[set[str] | None, str | None]:
-    rc, out, err = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+    rc, out, err = git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
     if rc != 0:
         detail = err.decode(errors="replace").strip() or "failed to enumerate ignored files"
         return None, f"misconfigured: {detail[-200:]}"
@@ -505,16 +470,16 @@ def _ignored_snapshot(workdir: Path, snap_root: Path) -> tuple[set[str] | None, 
 
 def _restore_tree(workdir: Path, saved_ignored: set[str], snap_root: Path,
                   patch_bytes: bytes | None = None) -> str | None:
-    ap_rc = _git_bytes(workdir, ["apply", "--binary"], stdin=patch_bytes)[0] if patch_bytes else 1
-    st_rc, st_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+    ap_rc = git_bytes(workdir, ["apply", "--binary"], stdin=patch_bytes)[0] if patch_bytes else 1
+    st_rc, st_out, _ = git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
     if ap_rc != 0 or st_rc != 0 or st_out.strip():
-        r_rc, _, r_err = _git_bytes(workdir, ["reset", "--hard", "HEAD"])
-        c_rc, _, c_err = _git_bytes(workdir, ["clean", "-fd"])
-        v_rc, v_out, _ = _git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
+        r_rc, _, r_err = git_bytes(workdir, ["reset", "--hard", "HEAD"])
+        c_rc, _, c_err = git_bytes(workdir, ["clean", "-fd"])
+        v_rc, v_out, _ = git_bytes(workdir, ["status", "--porcelain", "--untracked-files=normal"])
         if r_rc != 0 or c_rc != 0 or v_rc != 0 or v_out.strip():
             msg = (r_err or c_err).decode(errors="replace").strip() or "dirty status remained"
             return f"working tree restoration failed: {msg[-200:]}"
-    rc, cur_out, cur_err = _git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
+    rc, cur_out, cur_err = git_bytes(workdir, ["ls-files", "--others", "-i", "--exclude-standard", "-z"])
     if rc != 0:
         detail = cur_err.decode(errors="replace").strip() or "failed to enumerate ignored files"
         return f"working tree restoration failed: {detail[-200:]}"
@@ -632,7 +597,7 @@ def _scoped_test_cmd(base_cmd: list[str], runnable_tests: list[str]) -> tuple[li
 
 def check_untouched_tests(workdir: Path, base: str,
                           *, allow_existing_test_edits: bool = False) -> tuple[bool, str]:
-    _, entries, error = _diff_entries(Path(workdir), base)
+    _, entries, error = diff_entries(Path(workdir), base)
     if error:
         return False, error
     from .pr_size import DiffStat
@@ -648,7 +613,7 @@ def check_untouched_tests(workdir: Path, base: str,
 def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
                     timeout_s: int = 300) -> MutationResult:
     workdir = Path(workdir)
-    merge_base, entries, error = _diff_entries(workdir, base)
+    merge_base, entries, error = diff_entries(workdir, base)
     if error or not merge_base:
         return MutationResult("misconfigured", False, False, error or "invalid base")
     from .pr_size import DiffStat
@@ -665,7 +630,7 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
     code_paths = [p for p in non_test_paths if not _DOC_OR_CFG.search(p)]
     if not code_paths or not runnable_tests:
         return MutationResult("verified", False, True, "no paired code and runnable test changes; proof skipped")
-    p_rc, patch_bytes, _ = _git_bytes(workdir, ["diff", "--binary", merge_base, "HEAD", "--", *non_test_paths])
+    p_rc, patch_bytes, _ = git_bytes(workdir, ["diff", "--binary", merge_base, "HEAD", "--", *non_test_paths])
     if p_rc != 0 or not patch_bytes:
         return MutationResult("misconfigured", False, False, "failed to build non-test diff")
     base_cmd = list(test_cmd) if test_cmd is not None else ["npx", "vitest", "run"]
@@ -688,7 +653,7 @@ def prove_new_tests(workdir: Path, base: str, test_cmd: list[str] | None = None,
         }
         reverted, restore_err = False, None
         try:
-            ap_rc, _, _ = _git_bytes(workdir, ["apply", "-R", "--binary"], stdin=patch_bytes)
+            ap_rc, _, _ = git_bytes(workdir, ["apply", "-R", "--binary"], stdin=patch_bytes)
             if ap_rc != 0:
                 return MutationResult("misconfigured", False, False, "reverse patch failed")
             reverted = True

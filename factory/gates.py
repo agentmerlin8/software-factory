@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .mutation import check_untouched_tests, prove_new_tests
+from .git_diff import diff_entries
+from .pr_size import DiffStat
 
 SECRET_PATTERNS = [
     r"ghp_[A-Za-z0-9]{20,}",
@@ -33,8 +35,29 @@ _SECRET_RE = re.compile("|".join(SECRET_PATTERNS))
 @dataclass
 class GateResult:
     passed: bool
-    checks: dict[str, bool] = field(default_factory=dict)
+    outcomes: dict[str, bool] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
+    compact_proofs: bool = False
+
+    def __init__(self, passed: bool, outcomes: dict[str, bool] | None = None,
+                 failures: list[str] | None = None, compact_proofs: bool = False,
+                 *, checks: dict[str, bool] | None = None) -> None:
+        if checks is not None:
+            if outcomes is not None:
+                raise TypeError("provide either outcomes or checks, not both")
+            outcomes = checks
+        self.passed = passed
+        self.outcomes = {} if outcomes is None else outcomes
+        self.failures = [] if failures is None else failures
+        self.compact_proofs = compact_proofs
+
+    @property
+    def checks(self) -> dict[str, bool]:
+        """Legacy report omits successful proof checks on unconfigured runs."""
+        proofs = ("untouched_tests", "prove_tests")
+        if self.compact_proofs and all(self.outcomes.get(p) for p in proofs):
+            return {k: v for k, v in self.outcomes.items() if k not in proofs}
+        return self.outcomes
 
     def named_failures(self) -> str:
         return ", ".join(self.failures) if self.failures else "none"
@@ -190,29 +213,19 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
     u_allow = allow_existing_test_edits
     if charter is not None:
         from .charter import evaluate_paths
-        from .mutation import _diff_entries
-        _, d_entries, d_err = _diff_entries(workdir, base)
+        _, d_entries, d_err = diff_entries(workdir, base)
         touched = list(manifest) + [p for _, ps in d_entries for p in ps]
         evaluation = evaluate_paths(charter, touched)
         u_allow = False if d_err else (True if allow_existing_test_edits else (not evaluation.load_bearing and not charter.tests_are_load_bearing))
     u_ok, u_detail = check_untouched_tests(workdir, base, allow_existing_test_edits=u_allow)
     pres = prove_new_tests(workdir, base, test_cmd=eff_test_cmd)
 
-    # Preserves legacy 9-key dict in tests/test_gates.py when no tests/cmds are
-    # configured and both checks pass; any failure always exposes and blocks.
-    from .pr_size import DiffStat
-    expose_extra = (not u_ok or not pres.ok or eff_test_cmd is not None
-                    or eff_build_cmd is not None or allow_existing_test_edits or charter is not None
-                    or any(DiffStat(m, 0, 0).is_test for m in manifest))
-    if expose_extra:
-        checks["untouched_tests"] = u_ok
-        checks["prove_tests"] = pres.ok
-        if not u_ok:
-            failures.append(f"untouched_tests: {u_detail}")
-        if not pres.ok:
-            failures.append(
-                f"prove_tests: {getattr(pres, 'verdict', 'misconfigured')}: "
-                f"{getattr(pres, 'detail', '')}")
+    checks["untouched_tests"] = u_ok
+    checks["prove_tests"] = pres.ok
+    if not u_ok:
+        failures.append(f"untouched_tests: {u_detail}")
+    if not pres.ok:
+        failures.append(f"prove_tests: {pres.verdict}: {pres.detail}")
 
     ok, detail = check_manifest(workdir, base, manifest)
     checks["manifest"] = ok
@@ -263,7 +276,6 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
     # Test files are skipped — they exercise the server, they aren't it
     # (DSH-2: test_server.py false-flagged by network-surface detection).
     from .security import security_gate
-    from .pr_size import DiffStat
     sec_failures = []
     sec_network = False
     for m in manifest:
@@ -284,5 +296,6 @@ def pre_review(workdir: Path, *, base: str, manifest: list[str],
         if not ok:
             failures.append(f"contrast: {detail}")
 
-    return GateResult(passed=all(checks.values()), checks=checks,
-                      failures=failures)
+    compact = (eff_test_cmd is None and eff_build_cmd is None and charter is None
+               and not allow_existing_test_edits and not any(DiffStat(m, 0, 0).is_test for m in manifest))
+    return GateResult(all(checks.values()), checks, failures, compact_proofs=compact)
