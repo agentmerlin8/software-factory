@@ -90,13 +90,13 @@ lives in things that are tested, not in a model's head.
 ## What exists today vs what's next
 
 **Exists:** `dispatch.py` + `adapters/hermes.py` (launcher), the gate
-suite, controller/ledger/metrics/risk/budget, `process/intake-agent.md`
-(the one reusable role package so far). SKEL-1's coder/reviewer
-instructions were hand-built per dispatch — the loop is proven, the
-role library is not yet standing.
+suite and controller/ledger/metrics/risk/budget. The dispatch CLI includes the
+checked-in coder, intake and decomposer templates from `process/` together
+with the caller's `--instruction`. Other roles use the task instruction
+alone. The sealed package captures both texts before worker execution.
 
-**Next (owner-directed):** a runtime-neutral role library — coder,
-cross-family reviewer, plan-reviewer, test-planner, decomposer,
+**Next (owner-directed):** extend the runtime-neutral role library with
+cross-family reviewer, plan-reviewer, test-planner and
 orchestrator runbook — as `process/*.md` templates that `dispatch.seal()`
 composes with pinned inputs. Roles stay runtime-neutral (lineage.md:
 no Copilot `.agent.md` coupling); any harness drives them. Build the
