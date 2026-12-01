@@ -11,6 +11,9 @@ on:
     types: [ledger-submission]
   workflow_dispatch:
     inputs:
+      run_id:
+        description: "Run identifier approved in controller-policy.json"
+        required: true
       submission_url:
         description: "URL of the submission JSON (product-repo raw/artifact)"
         required: true
@@ -25,6 +28,8 @@ permissions:
 jobs:
   validate-and-append:
     runs-on: ubuntu-latest
+    env:
+      RUN_ID: ${{ github.event.client_payload.run_id || inputs.run_id }}
     steps:
       - name: Mint controller token
         id: app-token
@@ -54,7 +59,7 @@ jobs:
       - name: Validate + append (fail-closed)
         run: |
           python -m factory controller \
-            --ledger runs/todo-demo/ledger.jsonl \
+            --run "$RUN_ID" \
             --submission /tmp/submission.json \
             --policy controller-policy.json
 
@@ -62,7 +67,7 @@ jobs:
         run: |
           git config user.name "factory-controller[bot]"
           git config user.email "factory-controller[bot]@users.noreply.github.com"
-          git add runs/todo-demo/ledger.jsonl
+          git add -- "runs/$RUN_ID/ledger.jsonl"
           if git diff --cached --quiet; then
             echo "no change to commit"
             exit 0

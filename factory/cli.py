@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
+from .run_paths import run_directory
 from .ledger import Ledger, LedgerError
 from . import gates, inbox, metrics
 from .dispatch import seal
@@ -262,6 +263,19 @@ def _capture_diff_patch(workdir: Path, sha: str, patch_path: Path) -> bytes:
 
 def cmd_dispatch(args) -> int:
     """Seal a package and (unless --dry-run) run it via the Hermes adapter."""
+    if args.run is not None:
+        if args.ledger is not None or args.dispatch_dir is not None:
+            print("REFUSED: do not combine --run with explicit paths", file=sys.stderr)
+            return 2
+        try:
+            root = run_directory(args.run)
+        except ValueError as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 2
+        args.ledger, args.dispatch_dir = root / "ledger.jsonl", root / "dispatch"
+    elif not (args.ledger and args.dispatch_dir):
+        print("REFUSED: supply --run or both --ledger and --dispatch-dir", file=sys.stderr)
+        return 2
     if not args.story or any(c in args.story for c in "/\\*?[]\0") or ".." in args.story:
         print("REFUSED: unsafe story filename token", file=sys.stderr)
         return 2
@@ -404,16 +418,19 @@ def cmd_controller(args) -> int:
     import json as _json
     try:
         submission = _json.loads(Path(args.submission).read_text(encoding="utf-8"))
-        policy = None
-        if args.policy:
-            policy = _json.loads(Path(args.policy).read_text(encoding="utf-8"))
-        rows = append_submission(Ledger(Path(args.ledger)), submission, policy)
-        print(json.dumps({"appended": len(rows), "ledger": args.ledger}))
+        policy = _json.loads(Path(args.policy).read_text(encoding="utf-8"))
+        root = run_directory(args.run)
+        allowed = policy.get("allowed_runs") if isinstance(policy, dict) else None
+        if not isinstance(allowed, list) or args.run not in allowed:
+            raise ControllerError(f"run not approved by controller policy: {args.run!r}")
+        ledger = root / "ledger.jsonl"
+        rows = append_submission(Ledger(ledger), submission, policy)
+        print(json.dumps({"appended": len(rows), "ledger": str(ledger)}))
         return 0
-    except ControllerError as exc:
+    except ValueError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
-    except (OSError, _json.JSONDecodeError) as exc:
+    except OSError as exc:
         print(f"REFUSED: cannot read submission/policy: {exc}", file=sys.stderr)
         return 2
 
@@ -473,7 +490,8 @@ def main(argv: list[str] | None = None) -> int:
     cd.set_defaults(fn=cmd_check_decomp)
 
     dp = sub.add_parser("dispatch")
-    dp.add_argument("--ledger", default=str(_default_ledger()))
+    dp.add_argument("--run", help="write to runs/<run>/{ledger.jsonl,dispatch}")
+    dp.add_argument("--ledger", help="explicit local path; requires --dispatch-dir")
     dp.add_argument("--story", required=True); dp.add_argument("--role", required=True)
     dp.add_argument("--model", default=None); dp.add_argument("--provider", default=None)
     dp.add_argument("--workspace", default=None); dp.add_argument("--instruction", required=True)
@@ -483,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     dp.add_argument("--outputs", default="code committed,tests green")
     dp.add_argument("--repo", required=True); dp.add_argument("--sha", required=True)
     dp.add_argument("--manifest", required=True)
-    dp.add_argument("--dispatch-dir", default="runs/todo-demo/dispatch")
+    dp.add_argument("--dispatch-dir", help="explicit local path; requires --ledger")
     dp.add_argument("--workdir", required=True); dp.add_argument("--toolsets", default="terminal,file")
     dp.add_argument("--timeout", type=int, default=900); dp.add_argument("--dry-run", action="store_true")
     dp.add_argument("--skip-spec-check", action="store_true",
@@ -503,9 +521,9 @@ def main(argv: list[str] | None = None) -> int:
     it.set_defaults(fn=cmd_intake)
 
     ct = sub.add_parser("controller", help="validate + append an agent submission (SKEL-3, OC-14)")
-    ct.add_argument("--ledger", required=True)
+    ct.add_argument("--run", required=True, help="run identifier approved in controller policy")
     ct.add_argument("--submission", required=True, help="path to submission JSON")
-    ct.add_argument("--policy", default=None, help="path to controller policy JSON")
+    ct.add_argument("--policy", default="controller-policy.json", help="path to controller policy JSON")
     ct.set_defaults(fn=cmd_controller)
 
     args = p.parse_args(argv)

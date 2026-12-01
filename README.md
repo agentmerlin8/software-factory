@@ -39,6 +39,13 @@ CI/CD — involving the human only where the system cannot confidently decide.
 
 ## Visibility — the board
 
+**Run-scoped writes:** From the factory checkout, use `python -m factory dispatch --run RUN ...`
+to keep the ledger and dispatch artifacts together under `runs/RUN/`. Existing local
+callers may instead supply **both** `--ledger` and `--dispatch-dir`; neither defaults
+to the demo. For controller submissions, send `run_id` alongside `submission_url`
+in the dispatch payload (or set both workflow inputs). A human-reviewed change to
+`allowed_runs` in `controller-policy.json` enables a new controller destination.
+
 Work is tracked on the **[Software Factory board](https://github.com/orgs/agentmerlin8/projects/5)**
 (org project #5). Every work item is an issue in this repo. Three fields
 tell you everything at a glance:
