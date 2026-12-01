@@ -8,6 +8,8 @@ from collections import namedtuple
 from pathlib import Path
 from typing import Iterable
 
+from .git_diff import diff_entries, git_bytes
+
 
 class CharterError(ValueError):
     """Charter missing, incomplete, malformed, or policy-invalid (fail-closed)."""
@@ -168,11 +170,10 @@ def load_workspace_charter(workspace_path: Path) -> Charter | None:
 
 
 def had_baseline_charter(workdir: Path, base: str) -> bool:
-    from .mutation import _diff_entries, _git_bytes
-    merge_base, _, err = _diff_entries(Path(workdir), base)
+    merge_base, _, err = diff_entries(Path(workdir), base)
     if err or not merge_base: return False
-    if _git_bytes(Path(workdir), ["cat-file", "-e", f"{merge_base}:CHARTER.md"])[0] == 0: return True
-    rc, raw, _ = _git_bytes(Path(workdir), ["show", f"{merge_base}:workspace.json"])
+    if git_bytes(Path(workdir), ["cat-file", "-e", f"{merge_base}:CHARTER.md"])[0] == 0: return True
+    rc, raw, _ = git_bytes(Path(workdir), ["show", f"{merge_base}:workspace.json"])
     if rc != 0: return False
     try:
         ws = json.loads(raw.decode("utf-8"))
@@ -222,8 +223,7 @@ def check_backpressure(charter: Charter, pending_review_count: int | None, chang
 
 def check_self_modification(workdir: Path, base: str, charter: Charter | None = None,
                             *, allow_policy_edit: bool = False) -> tuple[bool, str]:
-    from .mutation import _diff_entries, _git_bytes
-    merge_base, entries, error = _diff_entries(Path(workdir), base)
+    merge_base, entries, error = diff_entries(Path(workdir), base)
     if error or not merge_base: return False, error or "invalid base"
     if allow_policy_edit: return True, "policy edits explicitly allowed"
     extra = [g for g in (charter.load_bearing if charter else []) if any(k in g for k in ("CHARTER", "policy", ".factory", "gates", "workflows"))]
@@ -231,7 +231,7 @@ def check_self_modification(workdir: Path, base: str, charter: Charter | None = 
         for raw_p in paths:
             norm = _norm_rel(raw_p)
             if not any(_match_glob(g, norm) for g in (*PROTECTED_SELF_MOD_GLOBS, *extra)): continue
-            if kind == "A" and norm == "CHARTER.md" and _git_bytes(Path(workdir), ["cat-file", "-e", f"{merge_base}:CHARTER.md"])[0] != 0:
+            if kind == "A" and norm == "CHARTER.md" and git_bytes(Path(workdir), ["cat-file", "-e", f"{merge_base}:CHARTER.md"])[0] != 0:
                 continue
             return False, f"protected policy/gate edit blocked ({kind}): {norm}"
     return True, "self-modification guard passed"

@@ -59,6 +59,7 @@ def test_pre_review_aggregates(repo):
          mock.patch.object(gates, "check_tests", return_value=(True, "")):
         res = gates.pre_review(repo, base="HEAD~1", manifest=["a.txt"])
     assert res.passed
+    assert res.outcomes["untouched_tests"] and res.outcomes["prove_tests"]
     assert res.checks == {"build": True, "tests": True,
                           "manifest": True, "secrets": True,
                           "boundaries": True, "announcements": True,
