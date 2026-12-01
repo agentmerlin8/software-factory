@@ -6,5 +6,5 @@ export default function App() {
     setTasks([...tasks, t]);
     setAnnouncement(`Added ${t.title}.`);
   }
-  return <p role="status" aria-live="polite">{announcement}</p>;
+  return <><button onClick={submit}>Add</button><p role="status" aria-live="polite">{announcement}</p></>;
 }
