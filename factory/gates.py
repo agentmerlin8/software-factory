@@ -39,6 +39,18 @@ class GateResult:
     failures: list[str] = field(default_factory=list)
     compact_proofs: bool = False
 
+    def __init__(self, passed: bool, outcomes: dict[str, bool] | None = None,
+                 failures: list[str] | None = None, compact_proofs: bool = False,
+                 *, checks: dict[str, bool] | None = None) -> None:
+        if checks is not None:
+            if outcomes is not None:
+                raise TypeError("provide either outcomes or checks, not both")
+            outcomes = checks
+        self.passed = passed
+        self.outcomes = {} if outcomes is None else outcomes
+        self.failures = [] if failures is None else failures
+        self.compact_proofs = compact_proofs
+
     @property
     def checks(self) -> dict[str, bool]:
         """Legacy report omits successful proof checks on unconfigured runs."""
