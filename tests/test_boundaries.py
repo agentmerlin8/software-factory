@@ -1,14 +1,10 @@
 """Boundary-check tests — the REAL round-3 crash regression."""
-import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from factory.boundaries import check_file, check_tree
 
-REPO = Path.home() / ".hermes/cache/scratch/factory-exp/todo-demo"
 
 DEFECTIVE = '''
 export function loadTasks(): Task[] {
@@ -74,19 +70,12 @@ def test_test_files_are_skipped(tmp_path):
     assert check_tree(tmp_path).passed
 
 
-@pytest.mark.skipif(not REPO.exists(), reason="product repo not cloned")
-def test_real_prefix_store_is_flagged(tmp_path):
+def test_real_prefix_store_is_flagged(historical_file):
     """The actual pre-fix store.ts from commit 0ceb1d2."""
-    old = subprocess.run(["git", "show", "0ceb1d2:src/store.ts"], cwd=REPO,
-                         capture_output=True, text=True)
-    if old.returncode != 0:
-        pytest.skip("commit not available")
-    p = tmp_path / "store.ts"
-    p.write_text(old.stdout)
+    p = historical_file("0ceb1d2", "src/store.ts")
     assert not check_file(p).passed
 
 
-@pytest.mark.skipif(not REPO.exists(), reason="product repo not cloned")
-def test_real_fixed_store_passes():
-    r = check_file(REPO / "src" / "store.ts")
+def test_real_fixed_store_passes(historical_file, fixed_revision):
+    r = check_file(historical_file(fixed_revision, "src/store.ts"))
     assert r.passed, r.named_failures()

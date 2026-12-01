@@ -1,16 +1,12 @@
 # Software Factory
 
-> **Picking up in a fresh session? Read [HANDOFF.md](HANDOFF.md) first.**
+> **Maintaining the factory? Start with [AGENTS.md](AGENTS.md)** for the code map, local checks and approval rules.
 
 Ground-up rewrite of the AI software factory: **idea → deployable artifact**,
 with the human involved at exactly the right steps.
 
-Status: Vision grilled (rounds 1–4) + two Fable external reviews
-dispositioned. **All owner calls OC-1…OC-16 ratified 2026-11-14.** Strategy
-per Fable review 2: **build with cuts** — a v1 walking skeleton + control
-arm replaces the contract-freeze-first roadmap; controller-writer security;
-update-before-review merge protocol; baseline/kill criterion. Next: build
-SKEL-1. Private until the demo works end-to-end; then public.
+For current work, use the board below and the relevant `runs/<run>/ledger.jsonl`.
+[HANDOFF.md](HANDOFF.md) and the design records below provide historical context.
 
 ## What this is
 
