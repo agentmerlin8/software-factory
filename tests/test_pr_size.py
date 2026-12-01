@@ -1,14 +1,10 @@
 """PR-size budget tests — calibrated against the REAL TOD-1 overrun."""
-import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from factory.pr_size import DiffStat, check, check_repo
 
-REPO = Path.home() / ".hermes/cache/scratch/factory-exp/todo-demo"
 
 
 def _s(path, a, d=0):
@@ -76,14 +72,13 @@ def test_test_classification():
     assert not _s("src/App.tsx", 1).is_test
 
 
-@pytest.mark.skipif(not REPO.exists(), reason="product repo not cloned")
-def test_real_tod1_is_over_budget():
+def test_real_tod1_is_over_budget(history_repo):
     """The empirical calibration: this PR took 7+ rounds and must be flagged.
 
     Pinned to TOD-1's merged head vs the scaffold commit — NOT the live
     checkout branch, which moves as later stories land (TOD-2 made the
     unpinned version diff main..tod-2 and silently pass)."""
-    b = check_repo(REPO, "947db84", head="d4297a3")
+    b = check_repo(history_repo, "947db84", head="d4297a3")
     assert not b.passed, "TOD-1 (934 lines, 522 CSS) must exceed the budget"
     assert b.visual > 400
     assert "visual/CSS" in b.named_failures()

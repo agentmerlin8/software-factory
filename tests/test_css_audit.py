@@ -3,16 +3,12 @@
 The point of discovery: a selector nobody enumerated must still be audited.
 Each test below is a defect that a hardcoded-list gate missed.
 """
-import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from factory.css_audit import audit_stylesheet, discover
 
-REPO = Path.home() / ".hermes/cache/scratch/factory-exp/todo-demo"
 
 BASE = """
 :root {
@@ -108,20 +104,14 @@ def test_decorative_pseudo_elements_skipped():
     assert not any("::before" in c.label for c in d.flat)
 
 
-@pytest.mark.skipif(not REPO.exists(), reason="product repo not cloned")
-def test_real_round4_prefix_is_caught():
-    old = subprocess.run(["git", "show", "89a491b:src/index.css"], cwd=REPO,
-                         capture_output=True, text=True)
-    if old.returncode != 0:
-        pytest.skip("commit unavailable")
-    findings = audit_stylesheet(old.stdout)
+def test_real_round4_prefix_is_caught(historical_file):
+    findings = audit_stylesheet(historical_file("89a491b", "src/index.css").read_text())
     labels = " ".join(f.label for f in findings)
     assert "::selection" in labels, "round-4 selection defect must be caught"
     assert "outline" in labels, "round-4 focus defect must be caught"
 
 
-@pytest.mark.skipif(not REPO.exists(), reason="product repo not cloned")
-def test_real_fixed_stylesheet_is_clean():
-    css = (REPO / "src/index.css").read_text()
+def test_real_fixed_stylesheet_is_clean(historical_file, fixed_revision):
+    css = historical_file(fixed_revision, "src/index.css").read_text()
     findings = audit_stylesheet(css)
     assert findings == [], [str(f) for f in findings]
