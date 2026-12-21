@@ -5,7 +5,29 @@
 > **FTR-BKO (#13: OSS Bake-Off Factory Improvements) is COMPLETE (5 of 5 merged):**
 > - **Merged:** `BKO-1` (#14, PR #19 @ `d063eb4`), `BKO-2` (#15, PR #20 @ `3571bae`), `BKO-3` (#16, PR #21 @ `beefd4b`), `BKO-4` (#17, PR #22 @ `5c9eee9`, 3 rounds), `BKO-5` (#18, PR #23 @ `03f5509`, 5 rounds). Suite: `296 passed, 8 skipped`. All 5 OSS bake-off upgrades (`announcements` scoping, `prove_new_tests` + `untouched_tests`, `CHARTER.md` + `LOAD_BEARING` + self-mod guard, centralized `workspace.json` Copilot role-to-model routing + stage `diff.patch` bundles, and `planning_guard` read-only baseline enforcement + `DECOMPOSITION.md` `Resolved vs. Escalated Decisions` table + `process/decomposer.md`) are LIVE on `main`!
 > - **Ledger & specs:** `runs/ftr-bko/ledger.jsonl` (`run_completed`) and `runs/ftr-bko/stories/{DECOMPOSITION,BKO-1..5}.md`.
-Last updated: 2026-11-30 · `BKO-5` merged @ `03f5509` (`FTR-BKO` 5/5 complete) · `main` == `origin/main`, clean.
+Last updated: 2026-12-21 · provider budget ban live (`copilot` structurally refused) · `FTR-BKO` 5/5 complete · `main` == `origin/main`, clean.
+
+> **2026-12-21 — PROVIDER BUDGET BAN (owner directive, Randy):** the Copilot plan
+> is OVER BUDGET → **no Copilot tokens for the rest of December 2026**; factory
+> work runs strictly on the Alibaba token-plan pool. Implemented structurally,
+> not by discipline:
+> - `workspace.json`: every role → `custom:alibaba-token-plan`
+>   (`intake`/`coder` = `deepseek-v4.1-flash`, `decomposer`/`planner` =
+>   `qwen3.8-max`, `plan_reviewer`/`reviewer` = `glm-5.3`), `copilot_review: "off"`,
+>   `banned_providers: ["copilot"]`, `allowed_providers: ["custom:alibaba-token-plan"]`.
+> - `factory/policy.py`: `banned_providers` + `allowed_providers` are enforced —
+>   a banned or non-allowlisted provider is REFUSED from config **and** from a CLI
+>   `--provider` override; a model-only route is refused while a policy is set
+>   (it would fall through to the process default provider); banning `copilot`
+>   requires `copilot_review="off"`.
+> - Default Hermes model/route moved to `deepseek-v4.1-flash` via
+>   `custom:alibaba-token-plan` (config backup: `config.yaml.bak-precopilotban-*`).
+> - Cross-family review is preserved INSIDE the pool: planner `qwen3.8-max` vs
+>   plan_reviewer `glm-5.3`; coder `deepseek-v4.1-flash` vs reviewer `glm-5.3`
+>   (second reviewer slot: `qwen3.8-flash`).
+> - Proof: unit suite `306 passed, 8 skipped`; four CLI refusal paths exit 2 with
+>   no ledger row; a real dispatch through the live route completed via Alibaba
+>   (2,327 in / 46 out tokens, `detail.provider = custom:alibaba-token-plan`).
 
 ## 0. Cold start (do this before anything else)
 
