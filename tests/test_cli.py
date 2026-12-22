@@ -42,6 +42,7 @@ def test_dispatch_dry_run_seals_and_records(tmp_path, capsys):
     rc = main([
         "dispatch", "--ledger", str(led),
         "--story", "TOD-1", "--role", "coder", "--model", "qwen4-max-preview",
+        "--provider", "custom:alibaba-token-plan",
         "--instruction", "Implement TDD", "--story-file", str(story),
         "--repo", "o/r", "--sha", "a" * 40, "--manifest", "src/store.ts",
         "--dispatch-dir", str(tmp_path / "dispatch"),
@@ -75,6 +76,7 @@ def test_dispatch_refuses_bad_spec(tmp_path, capsys):
     rc = main([
         "dispatch", "--ledger", str(tmp_path / "l.jsonl"),
         "--story", "TOD-9", "--role", "coder", "--model", "m",
+        "--provider", "custom:alibaba-token-plan",
         "--instruction", "i", "--story-file", str(story),
         "--repo", "o/r", "--sha", "a" * 40, "--manifest", "src/store.ts",
         "--dispatch-dir", str(tmp_path / "d"), "--workdir", str(tmp_path),

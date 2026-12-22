@@ -18,22 +18,27 @@ from factory.policy import PolicyError, WorkspacePolicy, load_policy
 def test_resolve_route_returns_configured_provider_and_model_per_role():
     policy = load_policy(Path(__file__).resolve().parents[1] / "workspace.json")
     expected = {
-        "intake": ("copilot", "mai-code-2-flash"),
-        "decomposer": ("copilot", "mai-code-2"),
-        "planner": ("copilot", "mai-code-2"),
-        "plan_reviewer": ("copilot", "mai-code-2"),
-        "coder": ("copilot", "mai-code-2-flash"),
-        "reviewer": ("copilot", "mai-code-2"),
+        "intake": ("custom:alibaba-token-plan", "deepseek-v4.1-flash"),
+        "decomposer": ("custom:alibaba-token-plan", "qwen3.8-max"),
+        "planner": ("custom:alibaba-token-plan", "qwen3.8-max"),
+        "plan_reviewer": ("custom:alibaba-token-plan", "glm-5.3"),
+        "coder": ("custom:alibaba-token-plan", "deepseek-v4.1-flash"),
+        "reviewer": ("custom:alibaba-token-plan", "glm-5.3"),
     }
     for role, (prov, mod) in expected.items():
         r = policy.resolve_route(role)
         assert (r.provider, r.model) == (prov, mod)
-    explicit = policy.resolve_route("coder", cli_model="other", cli_provider="custom")
-    assert explicit.provider == "custom" and explicit.model == "other"
-    model_only = policy.resolve_route("coder", cli_model="local-qwen")
-    assert model_only.provider is None and model_only.model == "local-qwen"
-    prov_only = policy.resolve_route("coder", cli_provider="openrouter")
-    assert prov_only.provider == "openrouter" and prov_only.model == "mai-code-2-flash"
+    explicit = policy.resolve_route("coder", cli_model="qwen3.8-flash",
+                                    cli_provider="custom:alibaba-token-plan")
+    assert explicit.provider == "custom:alibaba-token-plan" and explicit.model == "qwen3.8-flash"
+    prov_only = policy.resolve_route("coder", cli_provider="custom:alibaba-token-plan")
+    assert prov_only.provider == "custom:alibaba-token-plan" and prov_only.model == "deepseek-v4.1-flash"
+    # The live policy bans Copilot and refuses model-only routes (they would
+    # inherit the process default provider) — see tests/test_provider_policy.py.
+    with pytest.raises(PolicyError):
+        policy.resolve_route("coder", cli_model="local-qwen")
+    with pytest.raises(PolicyError):
+        policy.resolve_route("coder", cli_provider="copilot")
 
 
 def test_resolve_route_fails_closed_on_unrouted_role_or_malformed_entry():
@@ -83,7 +88,7 @@ def test_cli_dispatch_uses_workspace_routing_and_writes_stage_diff_patch(tmp_pat
     dispatch = tmp_path / "dispatch"
     fake = hermes.DispatchResult(0, "done", "", 1.25,
                                 {"input_tokens": 10, "output_tokens": 5,
-                                 "estimated_cost_usd": 0.02, "model": "mai-code-2"})
+                                 "estimated_cost_usd": 0.02, "model": "glm-5.3"})
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     with mock.patch.object(hermes, "run", return_value=fake) as run:
         rc = main(["dispatch", "--ledger", str(ledger), "--story", "BKO-4",
@@ -92,13 +97,13 @@ def test_cli_dispatch_uses_workspace_routing_and_writes_stage_diff_patch(tmp_pat
                    "--workdir", str(repo)])
     assert rc == 0
     called = run.call_args
-    assert called.kwargs["model"] == "mai-code-2"
-    assert called.kwargs["provider"] == "copilot"
+    assert called.kwargs["model"] == "glm-5.3"
+    assert called.kwargs["provider"] == "custom:alibaba-token-plan"
     patch = dispatch / "BKO-4-reviewer-01.diff.patch"
     assert patch.exists() and patch.stat().st_size == 0
     rows = Ledger(ledger).read()
-    assert rows[0]["model"] == "mai-code-2"
-    assert rows[0]["detail"]["provider"] == "copilot"
+    assert rows[0]["model"] == "glm-5.3"
+    assert rows[0]["detail"]["provider"] == "custom:alibaba-token-plan"
     assert rows[-1]["detail"]["diff_patch_bytes"] == 0
 
 

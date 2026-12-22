@@ -1,13 +1,15 @@
 {
-  "copilot_review": "required",
+  "copilot_review": "off",
   "human_merge": true,
+  "banned_providers": ["copilot"],
+  "allowed_providers": ["custom:alibaba-token-plan"],
   "routing": {
-    "intake": {"provider": "copilot", "model": "mai-code-2-flash"},
-    "decomposer": {"provider": "copilot", "model": "mai-code-2"},
-    "planner": {"provider": "copilot", "model": "mai-code-2"},
-    "plan_reviewer": {"provider": "copilot", "model": "mai-code-2"},
-    "coder": {"provider": "copilot", "model": "mai-code-2-flash"},
-    "reviewer": {"provider": "copilot", "model": "mai-code-2"}
+    "intake": {"provider": "custom:alibaba-token-plan", "model": "deepseek-v4.1-flash"},
+    "decomposer": {"provider": "custom:alibaba-token-plan", "model": "qwen3.8-max"},
+    "planner": {"provider": "custom:alibaba-token-plan", "model": "qwen3.8-max"},
+    "plan_reviewer": {"provider": "custom:alibaba-token-plan", "model": "glm-5.3"},
+    "coder": {"provider": "custom:alibaba-token-plan", "model": "deepseek-v4.1-flash"},
+    "reviewer": {"provider": "custom:alibaba-token-plan", "model": "glm-5.3"}
   },
-  "_note": "Randy 2026-11-16 (standing directive): when you create a PR, ALWAYS request the Copilot review and monitor it. Supersedes the earlier 'off' setting. Request + monitor to convergence; disposition every finding by execution; adjudicate vague human-assessment claims by probe."
+  "_note": "Randy 2026-12-21 (standing directive, supersedes the 2026-11-16 Copilot-review note): NO Copilot tokens for the rest of December 2026 — over budget on that plan. Every factory role routes to the Alibaba token-plan pool; copilot_review=off; provider 'copilot' is banned and 'custom:alibaba-token-plan' is the only allowed provider, enforced in factory/policy.py so neither a config edit nor a CLI --provider override can leak spend. Cross-family review is preserved INSIDE the pool: planner qwen3.8-max vs plan_reviewer glm-5.3, coder deepseek-v4.1-flash vs reviewer glm-5.3. Second reviewer slot for a symmetric panel: qwen3.8-flash via --provider custom:alibaba-token-plan --model qwen3.8-flash."
 }
