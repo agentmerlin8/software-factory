@@ -76,13 +76,69 @@ class SizeBudget:
 
 def diff_stats(workdir: Path, base: str = "origin/main",
                head: str = "HEAD") -> list[DiffStat]:
-    """Per-file numstat for base...head."""
+    """Per-file numstat for base...head.
+
+    FRC-1 (CAT-1 001-baseline): when the working tree is DIRTY, measure the
+    working tree (temporary index + add -A + diff --cached), never the empty
+    base..HEAD diff — a silent pass on uncommitted work let a ~613-line
+    product change read as 0 against the 400 cap. Same technique as
+    execution._capture_diff_patch; the real index is never touched.
+    """
+    workdir = Path(workdir)
+    st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
+                        cwd=str(workdir), capture_output=True, text=True)
+    if st.returncode == 0 and st.stdout.strip():
+        return _dirty_diff_stats(workdir, base)
     p = subprocess.run(["git", "diff", "--numstat", base, head],
                        cwd=str(workdir), capture_output=True, text=True)
     if p.returncode != 0:
         return []
+    return _parse_numstat(p.stdout)
+
+
+def _dirty_diff_stats(workdir: Path, base: str) -> list[DiffStat]:
+    """Numstat of base vs the working tree via an isolated temporary index."""
+    import os
+    import shutil
+    import tempfile
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    idx_p = subprocess.run(["git", "rev-parse", "--git-path", "index"],
+                           cwd=str(workdir), capture_output=True, text=True, env=env)
+    obj_p = subprocess.run(["git", "rev-parse", "--git-path", "objects"],
+                           cwd=str(workdir), capture_output=True, text=True, env=env)
+    if idx_p.returncode != 0 or obj_p.returncode != 0:
+        return []
+    real_idx = Path(idx_p.stdout.strip())
+    real_obj = Path(obj_p.stdout.strip())
+    if not real_idx.is_absolute():
+        real_idx = workdir / real_idx
+    if not real_obj.is_absolute():
+        real_obj = workdir / real_obj
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        tmp_idx, tmp_obj = td_p / "index", td_p / "objects"
+        for sub in ("info", "pack"):
+            (tmp_obj / sub).mkdir(parents=True)
+        if real_idx.is_file():
+            shutil.copy2(real_idx, tmp_idx)
+        iso_env = {**env, "GIT_INDEX_FILE": str(tmp_idx),
+                   "GIT_OBJECT_DIRECTORY": str(tmp_obj),
+                   "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(real_obj)}
+        add = subprocess.run(["git", "add", "-A"], cwd=str(workdir),
+                             capture_output=True, text=True, env=iso_env)
+        if add.returncode != 0:
+            return []
+        d = subprocess.run(["git", "diff", "--numstat", "--cached", base],
+                           cwd=str(workdir), capture_output=True, text=True, env=iso_env)
+        if d.returncode != 0:
+            return []
+        return _parse_numstat(d.stdout)
+
+
+def _parse_numstat(stdout: str) -> list[DiffStat]:
     out: list[DiffStat] = []
-    for line in p.stdout.splitlines():
+    for line in stdout.splitlines():
         parts = line.split("\t")
         if len(parts) != 3:
             continue

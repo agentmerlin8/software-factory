@@ -353,6 +353,64 @@ def _mount_guard(text: str, role_start: int, pairs: list[tuple[int, int]],
     return [], [], set(), None
 
 
+def _resolve_derived_flags(flags: set[str], text: str, states: dict[str, str]) -> set[str]:
+    """FRC-4: a flag with no useState setter may be a DERIVED const
+    (`const alertActive = rejected || categoryError !== "" || storageFailed`).
+    Resolve it to the underlying state flags it reads (bounded depth, cycle
+    safe). Unresolvable names are kept as-is (fail-closed: the original
+    literal-setter demand still applies)."""
+    consts = dict(re.findall(r"\bconst\s+(\w+)\s*=\s*([^;\n]+)", text))
+    resolved: set[str] = set()
+    pending = list(flags)
+    seen: set[str] = set()
+    while pending:
+        f = pending.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        if f in states or f not in consts:
+            resolved.add(f)
+            continue
+        names = set(re.findall(r"[A-Za-z_$][\w$]*", consts[f])) - {
+            "true", "false", "null", "undefined", "alert", f}
+        underlying = {n for n in names if n in states or n in consts}
+        if underlying:
+            pending.extend(underlying)
+        else:
+            resolved.add(f)
+    return resolved
+
+
+def _called_helpers(body: str, text: str, brace_ends: dict[int, int]) -> set[str]:
+    """Names of plain function helpers CALLED in body (one level, cycle-safe
+    enough for the clear-detection use: we only union their bodies)."""
+    declared = {m.group(1) for m in re.finditer(r"\bfunction\s+(\w+)\s*\(", text)}
+    called = {m.group(1) for m in re.finditer(r"\b(\w+)\s*\(", body)}
+    return called & declared
+
+
+def _success_clears(setter: str, success: str, text: str,
+                    brace_ends: dict[int, int], depth: int = 2) -> bool:
+    """Direct clear in the success path, or via a called helper (FRC-4:
+    clearAlerts() pattern). Bounded depth; only plain function declarations."""
+    clear = re.compile(r"\b" + re.escape(setter) + r"\s*\(\s*(false|\"\"|'')\s*\)")
+    if clear.search(success):
+        return True
+    if depth <= 0:
+        return False
+    for h in _called_helpers(success, text, brace_ends):
+        m = re.search(r"\bfunction\s+" + re.escape(h) + r"\s*\([^)]*\)\s*\{", text)
+        if not m:
+            continue
+        lo = m.end() - 1
+        hi = brace_ends.get(lo)
+        if hi is None:
+            continue
+        if _success_clears(setter, text[lo:hi], text, brace_ends, depth - 1):
+            return True
+    return False
+
+
 def check_stale_alert_flags(text: str, name: str, brace_ends: dict[int, int] | None = None,
                             pairs: list[tuple[int, int]] | None = None,
                             frame_ops: dict[int, list[tuple[str, int, int]]] | None = None,
@@ -366,6 +424,7 @@ def check_stale_alert_flags(text: str, name: str, brace_ends: dict[int, int] | N
     alerts: list[tuple[set[str], list[str], list[str], set[str], tuple[int, int] | None]] = []
     for m in _ALERT_FLAG_ROLE.finditer(text):
         fl = set(re.findall(r"[A-Za-z_$][\w$]*", m.group(1))) - {"true", "false", "null", "undefined", "alert"}
+        fl = _resolve_derived_flags(fl, text, states)
         g, s, u, sp = _mount_guard(text, m.start(), pairs, frame_ops, paren_ends, states)
         alerts.append((fl, g, s, u, sp))
     if not alerts:
@@ -387,8 +446,12 @@ def check_stale_alert_flags(text: str, name: str, brace_ends: dict[int, int] | N
                 if not in_subtree and not touches: continue
                 if setters and _guaranteed_unmount(success, setters[0], unmounts): continue
             for flag in sorted(flags):
-                clear = re.compile(r"\bset" + flag[0].upper() + re.escape(flag[1:]) + r"\s*\(\s*false\s*\)")
-                if not clear.search(success):
+                setter = states.get(flag)
+                if setter is None:
+                    # No useState setter and not resolvable to state: nothing
+                    # can clear it — a literal demand would be a false blocker.
+                    continue
+                if not _success_clears(setter, success, text, brace_ends):
                     failures.append(
                         f"{name}: {hname} mutates state but its success path never "
                         f"clears '{flag}' — a stale assertive alert can survive a "
