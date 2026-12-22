@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 runs/*/dispatch/
+runs/*/iterations/*/dispatch/
+node_modules/
+templates/wireframes/.storybook/storybook.lock

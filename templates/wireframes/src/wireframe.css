@@ -31,7 +31,7 @@ body { background: var(--paper); color: var(--ink); font-family: system-ui, sans
 .wf-sub { color: var(--ink-soft); margin: 0 0 16px; font-size: 0.9rem; }
 .wf-row { display: flex; gap: 8px; margin-bottom: 12px; }
 .wf-input {
-  flex: 1; padding: 10px 12px; border: 1px solid var(--rule);
+  flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid var(--rule);
   border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit;
 }
 .wf-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -62,3 +62,17 @@ body { background: var(--paper); color: var(--ink); font-family: system-ui, sans
 }
 .wf-filter[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
 .wf-filter:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* CAT-1 category surfaces — same palette, no new colors. */
+.wf-select {
+  padding: 8px 10px; border: 1px solid var(--rule); border-radius: 8px;
+  background: var(--surface); color: var(--ink); font: inherit; max-width: 140px;
+}
+.wf-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wf-group { margin-bottom: 14px; }
+.wf-group-head {
+  font-size: 0.95rem; margin: 14px 0 2px; padding-bottom: 4px;
+  border-bottom: 2px solid var(--rule); color: var(--ink);
+}
+.wf-group-count { color: var(--ink-soft); font-weight: 400; font-size: 0.85rem; }
+.wf-fixed { color: var(--ink-soft); font-size: 0.8rem; }
+.wf-manage { border: 1px solid var(--rule); border-radius: 8px; padding: 12px; margin: 10px 0; }
