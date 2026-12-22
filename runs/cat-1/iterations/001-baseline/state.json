@@ -1,0 +1,47 @@
+{
+  "base_full_sha": "bd5642e429c76245884da1a1fd47114c4cb3a979",
+  "phases": {
+    "preflight": "done",
+    "setup": "done",
+    "gate": "done",
+    "review": "done",
+    "pr": "done",
+    "holdout": "done",
+    "closeout": "done"
+  },
+  "detail": {
+    "preflight": {
+      "issue": 7,
+      "coder_route": "custom:alibaba-token-plan/deepseek-v4.1-flash",
+      "base": "bd5642e429c76245884da1a1fd47114c4cb3a979"
+    },
+    "setup": {
+      "worktree": "/home/merlin/.hermes/cache/scratch/wt-cat1-001-baseline",
+      "branch": "cat-1-001-baseline"
+    },
+    "gate": {
+      "disposition": "announcements refuted by execution; boundary_mutants verified"
+    },
+    "review": {
+      "verdict": "PASS",
+      "findings_deferred": 3,
+      "findings_rejected": 1
+    },
+    "pr": {
+      "url": "https://github.com/agentmerlin8/factory-todo-demo/pull/8"
+    },
+    "holdout": {
+      "passed": 13,
+      "failed": 1
+    },
+    "closeout": {}
+  },
+  "coder_rc": 1,
+  "pr_url": "https://github.com/agentmerlin8/factory-todo-demo/pull/8",
+  "holdout": {
+    "passed": 14,
+    "failed": 0,
+    "failures": [],
+    "note": "frozen-suite run: 13/14 (HLD-GROUP probe defect); corrected re-grade 14/14, disposition+correction in ledger"
+  }
+}
