@@ -108,7 +108,11 @@ describe("CAT-1 HOLDOUT — categories", () => {
     render(<App />);
     const sections = Array.from(
       document.querySelectorAll("section[aria-label], .wf-group, section"),
-    ).filter((s) => s.querySelector("h2,h3,[role=heading]") && s.querySelector("li"));
+    ).filter((s) => s.querySelector("h2,h3,[role=heading]") && s.querySelector("li"))
+      // v2 (FRC-6): a GROUP is a leaf section — an outer wrapper (e.g.
+      // <section aria-label="Tasks"> containing the groups) must not count
+      // as a fourth group. The spec mandates grouping, not a nesting shape.
+      .filter((s) => !s.querySelector("section"));
     const headers = sections.map(
       (s) => (s.querySelector("h2,h3,[role=heading]")?.textContent ?? "").trim(),
     );

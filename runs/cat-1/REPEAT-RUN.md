@@ -102,3 +102,14 @@ iteration where possible, so the metric delta is attributable.
   Wireframe overflow fix: .wf-input min-width:0 (Add button bled 12px past
   the card on AddWithCat/Full; re-measured 0px). node_modules + storybook
   lock gitignored.
+- 2026-12-21 (post-001-baseline): HOLDOUT v2 — HLD-GROUP selector now filters
+  to LEAF sections (`!s.querySelector("section")`). v1 false-failed on the
+  001-baseline product (FRC-6): its broad selector counted the outer
+  `<section aria-label="Tasks">` wrapper as a fourth group (expected 4 to
+  be 3). Diagnosed by execution (instrumented copy in
+  iterations/001-baseline/evidence/hld-group-probe/); the spec mandates
+  grouping, not a DOM nesting shape. v2 validated: 14/14 on the 001-baseline
+  tree (b12dc58). v1's both-direction validation used a flat-section
+  reference, which is why the wrapper case was missed — lesson recorded in
+  FRICTION.md. Iterations from 002 grade against v2; 001-baseline's corrected
+  re-grade (14/14) is equivalent, ledger correction event on record.
