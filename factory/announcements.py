@@ -393,7 +393,7 @@ def _success_clears(setter: str, success: str, text: str,
                     brace_ends: dict[int, int], depth: int = 2) -> bool:
     """Direct clear in the success path, or via a called helper (FRC-4:
     clearAlerts() pattern). Bounded depth; only plain function declarations."""
-    clear = re.compile(r"\b" + re.escape(setter) + r"\s*\(\s*(false|\"\"|'')\s*\)")
+    clear = re.compile(r"\b" + re.escape(setter) + r"\s*\(\s*(false|null|\"\"|'')\s*\)")
     if clear.search(success):
         return True
     if depth <= 0:
