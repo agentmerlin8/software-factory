@@ -1,0 +1,20 @@
+{
+  "passed": false,
+  "checks": {
+    "build": true,
+    "tests": true,
+    "untouched_tests": true,
+    "prove_tests": true,
+    "manifest": true,
+    "secrets": true,
+    "pr_size": true,
+    "announcements": true,
+    "boundaries": true,
+    "boundary_mutants": false,
+    "security": true,
+    "contrast": true
+  },
+  "failures": [
+    "boundary_mutants: inconclusive: could not isolate test 'propagates storage READ errors (strict mutation read)' in src/categories.spec.ts (exit=0, counts=(4, 0))"
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "base_full_sha": "bd5642e429c76245884da1a1fd47114c4cb3a979",
+  "phases": {
+    "preflight": "done",
+    "setup": "done",
+    "coder": "done",
+    "gate": "done",
+    "review": "done",
+    "pr": "done",
+    "holdout": "done",
+    "closeout": "done"
+  },
+  "detail": {
+    "preflight": {
+      "issue": 7,
+      "coder_route": "custom:alibaba-token-plan/deepseek-v4.1-flash",
+      "base": "bd5642e429c76245884da1a1fd47114c4cb3a979"
+    },
+    "setup": {
+      "worktree": "/home/merlin/.hermes/cache/scratch/wt-cat1-003-contracts",
+      "branch": "cat-1-003-contracts"
+    },
+    "coder": {
+      "rounds": 2,
+      "head": "b8066bd",
+      "cap_rescue": "orchestrator checkpoint 0d741ce"
+    },
+    "gate": {
+      "disposition": "12/12 PASS at 91eecc2 (post-FRC-9 harness)"
+    },
+    "review": {
+      "verdict": "PASS",
+      "rounds": 2,
+      "head": "91eecc2",
+      "findings_dispositioned": 3,
+      "round2_findings": 0
+    },
+    "pr": {
+      "url": "https://github.com/agentmerlin8/factory-todo-demo/pull/10"
+    },
+    "holdout": {
+      "passed": 13,
+      "failed": 1
+    },
+    "closeout": {}
+  },
+  "coder_rc": 1,
+  "coder2_rc": 0,
+  "review_rc": 0,
+  "coder3_rc": 0,
+  "review2_rc": 0,
+  "pr_url": "https://github.com/agentmerlin8/factory-todo-demo/pull/10",
+  "holdout": {
+    "passed": 13,
+    "failed": 1,
+    "failures": [
+      {
+        "probe": "CAT-1 HOLDOUT \u2014 categories HLD-CATADD: category created on the fly appears in selects; trimmed; persists",
+        "message": "AssertionError: expected [ '', '', '', '' ] to include 'Work'\n    at Proxy.<anonymous> (file:///home/merlin/Work/factory-bakeoff/base-todo-demo/node_modules/vitest/dist/chunks/index.CZzC1gGg.js:1791:15)\n    at Proxy.<anonymous> (file:///home/merlin/Work/factory-bakeoff/base-todo-demo/node_modules/vitest/dist/chunks/index.CZzC1gGg.js:1656:14)\n    at Proxy.methodWrapper (file:///home/merlin/Work/factory-bakeoff/base-todo-demo/node_modules/chai/index.js:1737:25)\n    at /home/merlin/.hermes/cache/sc"
+      }
+    ],
+    "regrade": {
+      "passed": 14,
+      "failed": 0,
+      "note": "corrected accessible-name selector; frozen suite untouched, v3 bump queued"
+    }
+  }
+}

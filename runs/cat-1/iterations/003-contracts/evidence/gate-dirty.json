@@ -1,0 +1,22 @@
+{
+  "passed": false,
+  "checks": {
+    "build": true,
+    "tests": true,
+    "untouched_tests": false,
+    "prove_tests": false,
+    "manifest": true,
+    "secrets": true,
+    "pr_size": true,
+    "announcements": true,
+    "boundaries": true,
+    "boundary_mutants": false,
+    "security": true,
+    "contrast": true
+  },
+  "failures": [
+    "untouched_tests: misconfigured: working tree is not clean",
+    "prove_tests: misconfigured: misconfigured: working tree is not clean",
+    "boundary_mutants: inconclusive: could not isolate test 'propagates storage READ errors (strict mutation read)' in src/categories.spec.ts (exit=0, counts=(4, 0))"
+  ]
+}
