@@ -1,0 +1,45 @@
+{
+  "base_full_sha": "bd5642e429c76245884da1a1fd47114c4cb3a979",
+  "phases": {
+    "preflight": "done",
+    "setup": "done",
+    "gate": "done",
+    "review": "done",
+    "pr": "done",
+    "holdout": "done",
+    "closeout": "done"
+  },
+  "detail": {
+    "preflight": {
+      "issue": 7,
+      "coder_route": "custom:alibaba-token-plan/deepseek-v4.1-flash",
+      "base": "bd5642e429c76245884da1a1fd47114c4cb3a979"
+    },
+    "setup": {
+      "worktree": "/home/merlin/.hermes/cache/scratch/wt-cat1-002-checkpoint",
+      "branch": "cat-1-002-checkpoint"
+    },
+    "gate": {
+      "disposition": "pr_size owner-exception 711; all other checks green"
+    },
+    "review": {
+      "verdict": "PASS",
+      "rounds": 2
+    },
+    "pr": {
+      "url": "https://github.com/agentmerlin8/factory-todo-demo/pull/9"
+    },
+    "holdout": {
+      "passed": 14,
+      "failed": 0
+    },
+    "closeout": {}
+  },
+  "coder_rc": 1,
+  "pr_url": "https://github.com/agentmerlin8/factory-todo-demo/pull/9",
+  "holdout": {
+    "passed": 14,
+    "failed": 0,
+    "failures": []
+  }
+}
