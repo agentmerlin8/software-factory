@@ -102,6 +102,24 @@ iteration where possible, so the metric delta is attributable.
   Wireframe overflow fix: .wf-input min-width:0 (Add button bled 12px past
   the card on AddWithCat/Full; re-measured 0px). node_modules + storybook
   lock gitignored.
+- 2026-12-23 (post-003-contracts): HOLDOUT v3 — FRC-6 class sweep. HLD-CATADD
+  false-failed on the 003 product: it read option.textContent, but the product
+  renders option accessible names via label/aria-label attributes (empty text
+  children — a deliberate choice keeping listitem textContent as the task title
+  alone, which the spec's accessible-name contracts encourage). Diagnosed by
+  execution (instrumented copy in iterations/003-contracts/evidence/hld-catadd-probe/);
+  corrected re-grade 14/14, correction event on record. v3 sweeps ALL probes for
+  DOM-text-shape assumptions: headerOf + HLD-GROUP headers + HLD-REASSIGN
+  errands-header query now read aria-label first (textContent fallback);
+  HLD-CATADD options read label ?? aria-label ?? textContent. Both-direction
+  validation: 14/14 green on the 003 conforming tree (91eecc2), and RED on a
+  stale-snapshot mutation (groupTasks ignoring the filter → HLD-FILTER fails,
+  13/1) — evidence holdout/v3-validation-{green,red}.json. Iterations from 004
+  grade against v3; 001–003 corrected re-grades remain equivalent.
+- 2026-12-23 (post-003-contracts): FRC-8 gate pre-check — boundary_mutants now
+  refuses duplicate claim test names UP FRONT (actionable message naming file,
+  name, count) instead of dying mid-sweep with "could not isolate". Regressions:
+  tests/test_boundary_mutants_dupnames.py (2 FAIL pre-fix, 3 PASS post-fix).
 - 2026-12-21 (post-001-baseline): HOLDOUT v2 — HLD-GROUP selector now filters
   to LEAF sections (`!s.querySelector("section")`). v1 false-failed on the
   001-baseline product (FRC-6): its broad selector counted the outer
