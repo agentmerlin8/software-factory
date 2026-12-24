@@ -1,0 +1,25 @@
+{
+  "base_full_sha": "bd5642e429c76245884da1a1fd47114c4cb3a979",
+  "phases": {
+    "preflight": "done",
+    "setup": "done",
+    "coder": "done",
+    "gate": "done"
+  },
+  "detail": {
+    "preflight": {
+      "issue": 7,
+      "coder_route": "custom:alibaba-token-plan/deepseek-v4.1-flash",
+      "base": "bd5642e429c76245884da1a1fd47114c4cb3a979"
+    },
+    "setup": {
+      "worktree": "/home/merlin/.hermes/cache/scratch/wt-cat1-004-contracts-v2",
+      "branch": "cat-1-004-contracts-v2"
+    },
+    "coder": {},
+    "gate": {
+      "disposition": "12/12 PASS at first-pass head 6cc3de8 (post-FRC-10 gate fix PR #35)"
+    }
+  },
+  "coder_rc": 0
+}
