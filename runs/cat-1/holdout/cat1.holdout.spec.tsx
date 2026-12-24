@@ -8,6 +8,9 @@
  * names, so any conforming implementation passes.
  *
  * Frozen 2026-12-21 against base bd5642e. Probes: 14.
+ * v2 (FRC-6): leaf-section group selector. v3 (FRC-6 class sweep, 003):
+ * accessible-name queries for headers/options (aria-label/label first,
+ * textContent fallback) — the spec mandates names, not DOM text shapes.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
@@ -66,8 +69,10 @@ function headerOf(title: string): string {
   const section = el.closest("section");
   if (!section) throw new Error(`task "${title}" is not inside a group section`);
   const h = section.querySelector("h2,h3,[role=heading]");
-  if (!h) throw new Error(`group section for "${title}" has no header`);
-  return h.textContent ?? "";
+  // v3 (FRC-6 class sweep): a header may carry its name in aria-label with
+  // styled/empty text children — the accessible name is the contract, not
+  // the text shape. Fall back to textContent only when no label is set.
+  return h?.getAttribute("aria-label") ?? h?.textContent ?? "";
 }
 
 /** Open the manage-categories panel if it is behind a toggle. */
@@ -113,9 +118,12 @@ describe("CAT-1 HOLDOUT — categories", () => {
       // <section aria-label="Tasks"> containing the groups) must not count
       // as a fourth group. The spec mandates grouping, not a nesting shape.
       .filter((s) => !s.querySelector("section"));
-    const headers = sections.map(
-      (s) => (s.querySelector("h2,h3,[role=heading]")?.textContent ?? "").trim(),
-    );
+    const headers = sections.map((s) => {
+      const h = s.querySelector("h2,h3,[role=heading]");
+      // v3: accessible name first (aria-label), textContent fallback — the
+      // spec mandates named groups with counts, not a text-child shape.
+      return (h?.getAttribute("aria-label") ?? h?.textContent ?? "").trim();
+    });
     // Expect exactly three groups: Errands(1), Home(2), Uncategorized(1)
     expect(headers.length).toBe(3);
     expect(headers[0]).toMatch(/errands/i);
@@ -185,8 +193,11 @@ describe("CAT-1 HOLDOUT — categories", () => {
     await addCategoryViaUI(user, "  Work  ");
     expect(storedCats().some((c) => c.name === "Work")).toBe(true);
     const selects = screen.getAllByRole("combobox");
+    // v3 (FRC-6 class): option accessible names may live in label/aria-label
+    // attributes with empty text children (keeps listitem textContent as the
+    // task title alone). The contract is the OPTION NAME, not its text shape.
     const options = Array.from(selects[0].querySelectorAll("option")).map(
-      (o) => o.textContent,
+      (o) => o.getAttribute("label") ?? o.getAttribute("aria-label") ?? o.textContent,
     );
     expect(options).toContain("Work");
     unmount();
@@ -258,9 +269,10 @@ describe("CAT-1 HOLDOUT — categories", () => {
     expect(headerOf("Buy oat milk")).toMatch(/3/);
     expect(headerOf("Renew passport")).toMatch(/1/);
     // Errands group now empty -> hidden
+    // v3: match the accessible name (aria-label) or the text, not text alone.
     const errandsHeader = Array.from(
       document.querySelectorAll("h2,h3,[role=heading]"),
-    ).find((h) => /errands/i.test(h.textContent ?? ""));
+    ).find((h) => /errands/i.test(h.getAttribute("aria-label") ?? h.textContent ?? ""));
     expect(errandsHeader).toBeUndefined();
     const stored = storedTasks().find((t) => t.id === "t1");
     expect(stored?.categoryId).toBe("c2");

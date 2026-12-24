@@ -150,6 +150,23 @@ def boundary_mutants(workdir: Path, base: str,
         return MutationResult("inconclusive", False, False,
                               "red baseline — refusing to report sweep results")
 
+    # FRC-8 pre-check: -t isolation requires each claim name to match exactly
+    # ONE test in its file. Duplicate names made the gate die mid-sweep with a
+    # cryptic "could not isolate" after minutes of mutant runs; refuse up front
+    # with the actionable list instead (fail-closed, same verdict class).
+    from collections import Counter
+    dupes: list[str] = []
+    for tf in test_files:
+        names = [n for f, n in _boundary_claims(tf, (workdir / tf).read_text(encoding="utf-8"))]
+        for name, count in Counter(names).items():
+            if count > 1:
+                dupes.append(f"{tf}: '{name}' x{count}")
+    if dupes:
+        return MutationResult(
+            "inconclusive", False, False,
+            "duplicate claim test names break -t isolation (rename to be "
+            "unique in-file): " + "; ".join(dupes))
+
     survivors: list[str] = []
     killed = 0
     for p, original, start, end, label in sites:
