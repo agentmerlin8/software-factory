@@ -157,11 +157,16 @@ describe("CAT-1 HOLDOUT — categories", () => {
     const { unmount } = render(<App />);
     const input = screen.getByRole("textbox", { name: /new task/i });
     await user.type(input, "Pick up parcel");
-    // category select beside the add input (default Uncategorized)
-    const selects = screen.getAllByRole("combobox");
-    const addSelect = selects.find(
-      (s) => (s.getAttribute("aria-label") ?? "").match(/new task|category for new/i),
-    );
+    // category select beside the add input (default Uncategorized).
+    // v3.1 (FRC-6 class): the accessible name may come from aria-label OR a
+    // <label for> association — both are valid WAI-ARIA naming. Query by
+    // computed accessible name, not one attribute shape.
+    const addSelect = screen.queryByRole("combobox", { name: /new task|category for new/i })
+      ?? screen.getAllByRole("combobox").find((s) => {
+        const id = s.getAttribute("id");
+        const lab = id ? document.querySelector(`label[for="${id}"]`) : null;
+        return /new task|category for new/i.test(lab?.textContent ?? "");
+      });
     expect(addSelect).toBeTruthy();
     await user.selectOptions(addSelect!, "c1");
     await user.click(screen.getByRole("button", { name: /^add$/i }));

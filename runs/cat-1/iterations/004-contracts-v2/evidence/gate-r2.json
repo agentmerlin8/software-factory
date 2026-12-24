@@ -1,0 +1,20 @@
+{
+  "passed": false,
+  "checks": {
+    "build": true,
+    "tests": true,
+    "untouched_tests": true,
+    "prove_tests": true,
+    "manifest": true,
+    "secrets": true,
+    "pr_size": false,
+    "announcements": true,
+    "boundaries": true,
+    "boundary_mutants": true,
+    "security": true,
+    "contrast": true
+  },
+  "failures": [
+    "pr_size: 413 product+visual changed lines exceeds the 400-line review budget (tests: 1248, counted separately)"
+  ]
+}

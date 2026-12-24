@@ -102,6 +102,17 @@ iteration where possible, so the metric delta is attributable.
   Wireframe overflow fix: .wf-input min-width:0 (Add button bled 12px past
   the card on AddWithCat/Full; re-measured 0px). node_modules + storybook
   lock gitignored.
+- 2026-12-23 (post-004-contracts-v2): HOLDOUT v3.1 — HLD-ADD found the
+  add-select via aria-label attribute only; 004 names it with a <label for>
+  association ("Category for new task") — equally valid WAI-ARIA naming.
+  Third FRC-6-class instance: probes must query COMPUTED ACCESSIBLE NAMES
+  (getByRole name), never one attribute shape. v3.1 uses
+  queryByRole("combobox", {name}) with a label[for] fallback. Both-direction
+  validated: 14/14 on the 004 tree (a1b3ac7); categoryId-ignoring mutant →
+  HLD-ADD RED (evidence holdout-v31{,-red}.json in iterations/004-contracts-v2/).
+  LESSON: the v3 sweep fixed text-shape assumptions but left NAMING-SHAPE
+  assumptions (aria-label vs label[for]); a probe suite should resolve
+  accessible names the way assistive tech does, not grep attributes.
 - 2026-12-23 (post-003-contracts): HOLDOUT v3 — FRC-6 class sweep. HLD-CATADD
   false-failed on the 003 product: it read option.textContent, but the product
   renders option accessible names via label/aria-label attributes (empty text

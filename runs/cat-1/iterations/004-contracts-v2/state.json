@@ -4,7 +4,11 @@
     "preflight": "done",
     "setup": "done",
     "coder": "done",
-    "gate": "done"
+    "gate": "done",
+    "review": "done",
+    "pr": "done",
+    "holdout": "done",
+    "closeout": "done"
   },
   "detail": {
     "preflight": {
@@ -18,8 +22,43 @@
     },
     "coder": {},
     "gate": {
-      "disposition": "12/12 PASS at first-pass head 6cc3de8 (post-FRC-10 gate fix PR #35)"
-    }
+      "disposition": "11/12 at a1b3ac7; pr_size 413 \u2014 owner exception requested (review-driven fix, 002 precedent)"
+    },
+    "review": {
+      "verdict": "PASS",
+      "rounds": 2,
+      "head": "a1b3ac7",
+      "round1": "FAIL 1 BLOCKER + 2 MAJOR (fixed@a1b3ac7)",
+      "round2_findings": 0
+    },
+    "pr": {
+      "url": "https://github.com/agentmerlin8/factory-todo-demo/pull/11"
+    },
+    "holdout": {
+      "passed": 13,
+      "failed": 1
+    },
+    "closeout": {}
   },
-  "coder_rc": 0
+  "coder_rc": 0,
+  "review_rc": 0,
+  "coder2_rc": 0,
+  "review2_rc": 0,
+  "pr_url": "https://github.com/agentmerlin8/factory-todo-demo/pull/11",
+  "holdout": {
+    "passed": 13,
+    "failed": 1,
+    "failures": [
+      {
+        "probe": "CAT-1 HOLDOUT \u2014 categories HLD-ADD: add-with-category lands in the chosen group and persists across remount",
+        "message": "AssertionError: expected undefined to be truthy\n    at /home/merlin/.hermes/cache/scratch/wt-cat1-004-contracts-v2/holdout/cat1.holdout.spec.tsx:165:23\n    at async file:///home/merlin/Work/factory-bakeoff/base-todo-demo/node_modules/vitest/dist/chunks/run.CjdgFZiW.js:2801:20"
+      }
+    ],
+    "regrade": {
+      "passed": 14,
+      "failed": 0,
+      "version": "v3.1",
+      "note": "accessible-name addSelect query; both-direction validated"
+    }
+  }
 }
