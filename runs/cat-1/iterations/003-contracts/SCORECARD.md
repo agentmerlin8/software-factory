@@ -7,7 +7,7 @@
 - Non-coder tokens: 1,566,889
 - Overhead ratio: 0.1127
 - Wall time (dispatch): 2278s
-- Human minutes: timer RUNNING at merge gate (started at presentation; stop on owner answer)
+- Human minutes: NOT RECORDED — owner AFK during the gate window; timer cleared per owner instruction (idle hold ≠ active attention; same treatment as 002)
 - Holdout: frozen run 13/14; corrected re-grade **14/14, 0 escaped defects**
   (HLD-CATADD probe defect — textContent option labels vs product's label/aria-label
   attributes; diagnosed by execution, correction event on record, v3 bump queued)
@@ -88,6 +88,6 @@ of compaction delta, holdout probe textContent assumption (FRC-6 class recur).
   orchestrator RE-VERIFIED clobber mutant RED→GREEN (sha256-matched restore)
 - reviewer-02 (scoped, 378s, 0.13M): PASS, 0 findings, independent
   emit-before-write mutant RED→GREEN on scratch copy
-- PR factory-todo-demo#10 open at 91eecc2; holdout frozen 13/14 → corrected
-  re-grade 14/14 (probe defect dispositioned + correction event); attention
-  timer running at merge gate
+- PR factory-todo-demo#10 CLOSED unmerged per protocol at 91eecc2; demo main
+  stays bd5642e; holdout frozen 13/14 → corrected re-grade 14/14 (probe defect
+  dispositioned + correction event); human_min NOT RECORDED (owner AFK)
