@@ -1,0 +1,20 @@
+{
+  "passed": false,
+  "checks": {
+    "build": true,
+    "tests": true,
+    "untouched_tests": true,
+    "prove_tests": true,
+    "manifest": true,
+    "secrets": true,
+    "pr_size": true,
+    "announcements": false,
+    "boundaries": true,
+    "boundary_mutants": true,
+    "security": true,
+    "contrast": true
+  },
+  "failures": [
+    "announcements: App.tsx: handleSubmit mutates state but its success path never clears 'tasks' \u2014 a stale assertive alert can survive a successful mutation (stale-alert-flag class); App.tsx: handleToggle mutates state but its success path never clears 'tasks' \u2014 a stale assertive alert can survive a successful mutation (stale-alert-flag class); App.tsx: handleDelete mutates state but its success path never clears 'tasks' \u2014 a stale assertive alert can survive a successful mutation (stale-alert-flag class); App.tsx: handleFilter mutates state but its success path never clears 'tasks' \u2014 a stale assertive alert can survive a successful mutation (stale-alert-flag class); App.tsx: handleRemoveCategory mutates state but its success path never clears 'tasks' \u2014 a stale assertive alert can survive a successful mutation (stale-alert-flag class); App.tsx: handleSetTaskCategory mutates state but its success path never clears 'tasks' \u2014 a stale assertive alert can survive a successful mutation (stale-alert-flag class)"
+  ]
+}

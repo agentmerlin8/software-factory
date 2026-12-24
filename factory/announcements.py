@@ -353,6 +353,38 @@ def _mount_guard(text: str, role_start: int, pairs: list[tuple[int, int]],
     return [], [], set(), None
 
 
+def _strip_string_literals(expr: str) -> str:
+    """FRC-10: remove quoted string CONTENT from a derived-flag expression.
+
+    `const alertMessage = rejected ? "Give the task a name…" : …` — the words
+    inside the message strings ("task", "tasks", "name") are prose, not flag
+    references. Tokenizing them made the resolver demand clears for unrelated
+    state (e.g. `tasks`, the task LIST) — false blockers on every handler.
+    Replace each literal with a placeholder token so structure survives.
+    """
+    out: list[str] = []
+    i, n = 0, len(expr)
+    quote = ""
+    while i < n:
+        c = expr[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+                out.append("_STR_")
+            i += 1
+            continue
+        if c in "\"'`":
+            quote = c
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _resolve_derived_flags(flags: set[str], text: str, states: dict[str, str]) -> set[str]:
     """FRC-4: a flag with no useState setter may be a DERIVED const
     (`const alertActive = rejected || categoryError !== "" || storageFailed`).
@@ -371,8 +403,8 @@ def _resolve_derived_flags(flags: set[str], text: str, states: dict[str, str]) -
         if f in states or f not in consts:
             resolved.add(f)
             continue
-        names = set(re.findall(r"[A-Za-z_$][\w$]*", consts[f])) - {
-            "true", "false", "null", "undefined", "alert", f}
+        names = set(re.findall(r"[A-Za-z_$][\w$]*", _strip_string_literals(consts[f]))) - {
+            "true", "false", "null", "undefined", "alert", "_STR_", f}
         underlying = {n for n in names if n in states or n in consts}
         if underlying:
             pending.extend(underlying)
