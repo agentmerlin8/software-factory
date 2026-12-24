@@ -384,6 +384,26 @@ def _discover_boundary_guards(workdir: Path, src_files: list[str]
                     tail = re.match(r"\s*\|\|\s*", text[e:e + 8])
                     if tail:
                         e += tail.end()
+                    else:
+                        # FRC-9: a STANDALONE guard (`if (!g(x)) continue;`)
+                        # has no || tail — deleting just the call leaves
+                        # `if () continue;`, a parse error, and every claim
+                        # run reports inconclusive regardless of test quality.
+                        # Delete the WHOLE if-statement instead: semantically
+                        # the guard is gone (malformed entries flow through),
+                        # and the mutant stays parseable.
+                        stmt = re.match(
+                            r"[ \t]*if\s*\(\s*" + re.escape(m.group(0)) +
+                            r"\s*\)\s*(?:continue|return|break)\s*;[ \t]*",
+                            lines[j])
+                        if stmt and stmt.start() <= m.start() and stmt.end() >= m.end():
+                            s = offsets[j] + stmt.start()
+                            e = offsets[j] + stmt.end()
+                            # keep the line's newline so line structure holds
+                            if text[e:e + 1] == "\n":
+                                e += 1
+                            sites.append((p, text, s, e, m.group(0).strip()))
+                            continue
                     sites.append((p, text, s, e, m.group(0).strip()))
     return sites
 
