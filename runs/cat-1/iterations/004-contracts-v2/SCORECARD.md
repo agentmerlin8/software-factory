@@ -1,19 +1,18 @@
 # CAT-1 iteration 004-contracts-v2 — scorecard
 
 - Issue: agentmerlin8/factory-todo-demo#7 · base `bd5642e`
-- PR: https://github.com/agentmerlin8/factory-todo-demo/pull/11 (head a1b3ac7)
+- PR: https://github.com/agentmerlin8/factory-todo-demo/pull/11 — **MERGED** (squash 75a2df1, owner-approved with size exception)
 - Dispatches (total): 4 (2 coder + 2 reviewer)
 - Coder tokens: 8,100,667
 - Non-coder tokens: 3,289,862
 - Overhead ratio: 0.406
 - Wall time (dispatch): 3009s
-- Human minutes: timer RUNNING at merge gate (owner present this iteration)
+- Human minutes: **20.25** — FIRST measured attention in CAT-1 (owner present at gate)
 - Holdout: frozen v3 run 13/14; **v3.1 re-grade 14/14, 0 escaped defects**
   (HLD-ADD probe assumed aria-label-only naming; 004 uses <label for> —
   equally valid; diagnosed by execution, correction event, v3.1 bump)
-- Gate: 11/12 at final head — sole failure **pr_size 413 > 400**, owner
-  exception REQUESTED (+13 is the review-driven BLOCKER/MAJOR fix; 002
-  precedent: +23 exception for the same decision class)
+- Gate: 11/12 at final head — pr_size 413 > 400, **owner exception GRANTED**
+  (+13 review-driven BLOCKER/MAJOR fix; 002 precedent)
 - Review: FAIL round 1 (1 BLOCKER + 2 MAJOR, all executed probes) →
   PASS round 2 (0 findings, 11/11 own probes + independent mutation)
 
@@ -97,6 +96,6 @@ file-mutation verifier path-prefix warning (cosmetic, recovered).
 - reviewer-02 (scoped, 985s, 0.20M): PASS — 11/11 own probes (windows,
   failure orders, snapshot contract, unknown-id, double-write drop case),
   independent mutation RED→GREEN sha256-verified, 202/202
-- PR factory-todo-demo#11 open at a1b3ac7; holdout v3 13/14 → v3.1 re-grade
-  14/14 (probe naming-shape defect dispositioned + correction); attention
-  timer RUNNING at merge gate (owner present)
+- PR factory-todo-demo#11 MERGED at 75a2df1 (owner approved, size exception
+  granted); holdout v3.1 14/14, 0 escaped; human_min 20.25 recorded; demo main
+  advances — 001–004 comparison series CLOSED, next story re-pins at 75a2df1

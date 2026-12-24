@@ -10,7 +10,7 @@ re-runs the SAME spec from the SAME base so runs are comparable.
 | Source-of-truth issue | `agentmerlin8/factory-todo-demo#7` (CAT-1) — the factory ALWAYS works off a GitHub issue; no dispatch without an issue number |
 | Board | https://github.com/orgs/agentmerlin8/projects/6 (org project #6, "Factory Todo Demo — Pipeline"; Status/Stage/Work Type axes) |
 | Product repo | `agentmerlin8/factory-todo-demo` (public) |
-| Base SHA | `bd5642e` (main tip at story freeze, 2026-12-21) |
+| Base SHA | `75a2df1` (demo main tip after 004 MERGED, 2026-12-24; was `bd5642e` for 001–003) — future iterations re-pin here; the categories feature is now IN the demo, so the next canonical story must be a NEW feature (CAT-1 as written is already implemented at base) |
 | Story spec | `runs/cat-1/stories/CAT-1.md` (spec-gate PASS at freeze) |
 | Decomposition | `runs/cat-1/stories/DECOMPOSITION.md` (check-decomp PASS, 0 escalations) |
 | Wireframes | `templates/wireframes` → Storybook "To-Do Categories (CAT-1)" |
@@ -102,6 +102,13 @@ iteration where possible, so the metric delta is attributable.
   Wireframe overflow fix: .wf-input min-width:0 (Add button bled 12px past
   the card on AddWithCat/Full; re-measured 0px). node_modules + storybook
   lock gitignored.
+- 2026-12-24 (004-contracts-v2 MERGED): owner approved demo PR #11 with the
+  pr_size exception (413, +13 review-driven fix). Squash-merged as 75a2df1 —
+  demo main ADVANCES from bd5642e for the first time. human_min 20.25 recorded
+  (FIRST measured attention in CAT-1; owner present at the gate). Consequence:
+  CAT-1's spec is now implemented at base; the next iteration needs a NEW
+  canonical story (or a CAT-2 spec) pinned at 75a2df1. The 001–004 comparison
+  series is complete and closed.
 - 2026-12-23 (post-004-contracts-v2): HOLDOUT v3.1 — HLD-ADD found the
   add-select via aria-label attribute only; 004 names it with a <label for>
   association ("Category for new task") — equally valid WAI-ARIA naming.

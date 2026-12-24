@@ -38,7 +38,12 @@
       "passed": 13,
       "failed": 1
     },
-    "closeout": {}
+    "closeout": {
+      "merged": true,
+      "merge_commit": "75a2df1",
+      "human_min": 20.25,
+      "pr_size_exception": "granted at 413"
+    }
   },
   "coder_rc": 0,
   "review_rc": 0,
