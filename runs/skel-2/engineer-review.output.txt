@@ -1,0 +1,65 @@
+Verdict: **REQUEST-CHANGES**
+
+Here is my review:
+
+---
+
+GOOD (what the intake process got right)
+
+- Wireframes are complete: every feature in the PRD has a corresponding Storybook story, and the empty-list state (ListEmpty) is included without being asked.
+- The Task interface (id, title, completed) is clean and minimal — exactly right for this scope.
+- CSS custom properties with dark-mode overrides, focus-visible outlines, and accessible markup (aria-label, role="group", aria-pressed) are all present — the builder can copy these patterns directly.
+- Scope discipline: no user accounts, no cloud sync, no categories, no drag-to-reorder. The feature list stays small.
+- The warm-paper palette is consistently applied and the visual hierarchy is clear.
+
+---
+
+CONCERNS
+
+[1] BLOCKER — No acceptance criteria for any feature
+
+The PRD says each feature "becomes a story slice" but defines zero concrete acceptance criteria. An engineer cannot tell when a feature is done. Examples of what's missing:
+
+- Add: what happens on empty/whitespace-only input? Is duplicate detection in scope? Max title length?
+- Complete: should completed tasks move to the bottom? Does the count update?
+- Delete: is there a confirmation step, or is it immediate (as the wireframe shows)?
+- Filter: what does "0 shown" look like for each filter? The FilterView wireframe shows no empty-filter-results state — only "0 shown" text.
+
+Fix: Add at minimum one concrete AC per feature. E.g., "Add: user types a title and submits via Enter or button click; empty or whitespace-only input is rejected with no error toast (the button is simply a no-op); task appears at the top of the list."
+
+[2] BLOCKER — Persistence is unspecified
+
+The wireframe copy says "Everything stays in this browser," but the PRD itself never specifies the persistence mechanism. The engineer must guess: localStorage? IndexedDB? Is data scoped per-browser, per-origin? What happens when localStorage is full or unavailable (private browsing in some browsers)?
+
+Fix: Add a Persistence section to the PRD. For a local-first app this size, "localStorage with a single JSON key; graceful degradation to in-memory-only with a console warning on write failure" would be sufficient.
+
+[3] MAJOR — "Daily tasks" ambiguity from the original is silently dropped
+
+The original description says "track daily tasks." This could mean either (a) the app is for daily-use task tracking (generic to-do list — what the PRD assumes), or (b) tasks have a daily aspect (resetting each day, due dates, recurring tasks). The PRD never acknowledges or resolves this ambiguity. If the user meant (b), the feature set is missing the entire daily concept.
+
+Fix: Add a short note: "The 'daily' qualifier is interpreted as 'an app used daily' rather than 'tasks with daily recurrence.' If daily reset/recurrence is required, it is out of scope for this initial version."
+
+[4] MAJOR — Data model not in the PRD
+
+The Task shape (id: string, title: string, completed: boolean) exists only in the wireframe TypeScript source. A builder reading the PRD alone would not know the schema.
+
+Fix: Include the Task interface in the PRD body. Also specify: who generates the id (crypto.randomUUID()? Date.now()? incrementing counter?), and whether tasks have creation timestamps (relevant if "newest-first" ordering is a requirement).
+
+[5] MINOR — "Newest-first" ordering is asserted only in a code comment
+
+`Wireframes.tsx:28` says "newest-first" but (a) the mock data doesn't demonstrate it, (b) the PRD doesn't mention ordering at all, and (c) no timestamp field exists on Task to enable it. If ordering is a requirement, it needs a data field and PRD text. If it was just a throwaway comment, remove it so the builder isn't confused.
+
+[6] MINOR — FilterView has no empty-filter-results state
+
+`TaskList` has a proper `wf-empty` message when the list is empty. `FilterView` shows an empty `<ul>` and "0 shown" when a filter matches nothing. That's not user-friendly — a message like "No active tasks" / "No completed tasks" is expected. The CSS class already exists for this; the wireframe just doesn't use it.
+
+[7] MINOR — No composite view
+
+Each story shows one interaction in isolation. No single story demonstrates how add + toggle + delete + filter compose (e.g., if I filter to "Active" and toggle a task complete, does it vanish from view?). The builder must synthesize integration behavior without a reference. Consider adding one "Full" story that wires all features together with local state.
+
+---
+
+SUMMARY
+
+This PRD captures the shape of the app but is missing the specificity an engineer needs to start building without inventing product decisions. The two blockers (no ACs, no persistence spec) plus the "daily" ambiguity make it impossible to approve as-is. The wireframes are strong and the scope is right — fix the gaps above and it's ready.
+engineer review wall_s=139
